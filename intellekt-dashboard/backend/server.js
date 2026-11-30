@@ -8108,11 +8108,11 @@ app.get('/test-batch/students/next-roll', requireTestBatchAttendanceMarksAccess,
 
 app.get('/test-batch/students', requireTestBatchAttendanceMarksAccess, async (req, res) => {
   try {
-    // This app uses existing IA records in public.students.
-    // Do not sync/copy them into test_batch_students or require test_series.
+    // Test Batch students are maintained separately in public.test_batch_students.
+    // Do not pull Regular IA students from public.students or depend on Test Series.
     const { search, class: className } = req.query;
     const values = [];
-    let where = "WHERE UPPER(TRIM(s.roll_no)) ~ '^(?:[0-9]{2,4})?IA[0-9]{3,}$'";
+    let where = 'WHERE 1=1';
 
     if (className) {
       values.push(String(className).trim());
@@ -8125,30 +8125,18 @@ app.get('/test-batch/students', requireTestBatchAttendanceMarksAccess, async (re
     }
 
     const result = await pool.query(
-      'SELECT s.roll_no, s.name, s.class, s.board, ' +
-      "COALESCE(STRING_AGG(DISTINCT TRIM(sub.subject_name), ', ' ORDER BY TRIM(sub.subject_name)), '') AS subjects, " +
+      'SELECT s.roll_no, s.name, s.class, s.board, s.subjects, ' +
       'NULL::integer AS test_series_id, NULL::text AS test_series_name ' +
-      'FROM public.students s ' +
-      'LEFT JOIN public.student_subjects ss ON UPPER(TRIM(ss.roll_no)) = UPPER(TRIM(s.roll_no)) ' +
-      'LEFT JOIN public.subjects sub ON sub.subject_id = ss.subject_id ' +
+      'FROM public.test_batch_students s ' +
       where +
-      ' GROUP BY s.roll_no, s.name, s.class, s.board ' +
       ' ORDER BY s.roll_no ASC',
       values
     );
 
-    const classValues = [];
-    let classWhere = "WHERE UPPER(TRIM(s.roll_no)) ~ '^(?:[0-9]{2,4})?IA[0-9]{3,}$'";
-    if (search) {
-      classValues.push('%' + String(search).trim() + '%');
-      classWhere += ' AND (s.roll_no ILIKE $' + classValues.length + ' OR s.name ILIKE $' + classValues.length + ')';
-    }
     const classResult = await pool.query(
-      'SELECT DISTINCT TRIM(s.class) AS class FROM public.students s ' +
-      classWhere +
-      " AND s.class IS NOT NULL AND TRIM(s.class) <> '' " +
-      'ORDER BY TRIM(s.class) ASC',
-      classValues
+      'SELECT DISTINCT TRIM(s.class) AS class FROM public.test_batch_students s ' +
+      "WHERE s.class IS NOT NULL AND TRIM(s.class) <> '' " +
+      'ORDER BY TRIM(s.class) ASC'
     );
 
     return res.json({
