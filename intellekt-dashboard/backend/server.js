@@ -6638,16 +6638,15 @@ app.get('/test-batch/subject-tests/student/:rollNo', async (req, res) => {
         AND UPPER(TRIM(r.test_code))=UPPER(TRIM(t.test_code))
        WHERE t.subject_based_flow=TRUE
          AND LOWER(TRIM(t.class_name))=LOWER(TRIM($2))
-         AND LOWER(REGEXP_REPLACE(t.board, '[^a-zA-Z]', '', 'g'))=
-             LOWER(REGEXP_REPLACE($3, '[^a-zA-Z]', '', 'g'))
          AND t.status NOT IN ('Cancelled','Completed','Returned')
        ORDER BY t.created_at DESC, t.test_code ASC`,
-      [rollNo, String(student.class || ''), String(student.board || '')]
+      [rollNo, String(student.class || '')]
     );
 
     const eligible = testsResult.rows.filter(test => {
       const subject = String(test.subject_name || '').trim().toLowerCase();
-      return subjectList.includes(subject) || subjectList.includes('both');
+      const boardMatches = normalizeTestBatchBoard(test.board) === normalizeTestBatchBoard(student.board);
+      return boardMatches && (subjectList.includes(subject) || subjectList.includes('both'));
     });
     res.json({ tests: eligible.map(test => ({ ...test, new_rule: true })) });
   } catch (error) {
