@@ -8164,8 +8164,8 @@ app.post('/test-batch/students', requireTestBatchAttendanceMarksAccess, async (r
     const cleanRollNo = String(roll_no || '').trim().toUpperCase();
     if (!cleanRollNo) return res.status(400).json({ error:'Roll number is required; enter it manually.' });
     if (!/^(?:IAT|(?:\d{2,4})?IA)\d{3,}$/.test(cleanRollNo)) return res.status(400).json({ error:'Use a valid Test Batch student ID such as IA001, 27IA001 or IAT014.' });
-    if (!name || !className || !subjects) {
-      return res.status(400).json({ error:'Roll number, student name, class and subjects are required' });
+    if (!name || !className || !test_series_id || !subjects) {
+      return res.status(400).json({ error:'Roll number, student name, class, subjects and test series are required' });
     }
     if (academic_year_from && !/^\d{4}$/.test(String(academic_year_from))) return res.status(400).json({ error:'Academic Year From must be a four-digit year.' });
     if (academic_year_to && !/^\d{4}$/.test(String(academic_year_to))) return res.status(400).json({ error:'Academic Year To must be a four-digit year.' });
@@ -8174,18 +8174,8 @@ app.post('/test-batch/students', requireTestBatchAttendanceMarksAccess, async (r
     const validSubjects = validateTestBatchSubjects(subjects);
     if (!validSubjects) return res.status(400).json({ error:'Select Mathematics, Physics or Both' });
 
-    // Test Series is no longer selected in the Test Batch app. Keep the
-    // legacy required database column populated with the first existing series
-    // so current test databases remain compatible while students are assigned
-    // by class and test code.
-    let defaultSeries = null;
-    if (test_series_id) {
-      defaultSeries = await validateTestBatchSeries(test_series_id);
-      if (!defaultSeries) return res.status(400).json({ error:'Invalid Test Series' });
-    } else {
-      const seriesResult = await pool.query('SELECT id, name FROM test_series ORDER BY id LIMIT 1');
-      defaultSeries = seriesResult.rows[0] || null;
-      if (!defaultSeries) return res.status(400).json({ error:'Test Batch setup is incomplete. Please contact the administrator.' });
+    if (!await validateTestBatchSeries(test_series_id)) {
+      return res.status(400).json({ error:'Invalid Test Series' });
     }
 
     // Normalize optional email values so whitespace is stored as NULL, not an empty string.
@@ -8235,7 +8225,7 @@ app.post('/test-batch/students', requireTestBatchAttendanceMarksAccess, async (r
         school_name ? String(school_name).trim() : null,
         validSubjects,
         finalPassword,
-        Number(defaultSeries.id),
+        Number(test_series_id),
         req.testBatchAdminId,
         date_of_birth || null,
         academic_year_from || null,
