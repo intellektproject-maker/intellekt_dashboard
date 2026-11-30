@@ -8584,6 +8584,49 @@ app.get('/test-batch/student/:roll_no', async (req,res) => {
 });
 
 /* =========================================================
+   TEST BATCH MOBILE STUDENT PROFILE
+   Existing IA student accounts are stored in public.students.
+   Keep Test Batch marks/attendance in their dedicated tables.
+========================================================= */
+app.get('/test-batch/student/:rollNo', async (req, res) => {
+  try {
+    const roll = String(req.params.rollNo || '').toUpperCase().trim();
+    if (!/^(?:IAT|(?:\\d{2,4})?IA)\\d{3,}$/.test(roll)) {
+      return res.status(400).json({ error: 'Invalid student roll number' });
+    }
+
+    // Existing IA students are already provisioned in public.students.
+    const existingStudent = await pool.query(
+      'SELECT roll_no, name, class, board FROM public.students WHERE UPPER(TRIM(roll_no)) = UPPER(TRIM($1)) LIMIT 1',
+      [roll]
+    );
+    if (existingStudent.rows.length > 0) {
+      return res.json({
+        ...existingStudent.rows[0],
+        test_series_name: null
+      });
+    }
+
+    // Retain compatibility with students created in the separate Test Batch table.
+    const testBatchStudent = await pool.query(
+      'SELECT roll_no, name, class, board FROM public.test_batch_students WHERE UPPER(TRIM(roll_no)) = UPPER(TRIM($1)) LIMIT 1',
+      [roll]
+    );
+    if (testBatchStudent.rows.length > 0) {
+      return res.json({
+        ...testBatchStudent.rows[0],
+        test_series_name: null
+      });
+    }
+
+    return res.status(404).json({ error: 'Student not found' });
+  } catch (err) {
+    console.error('GET /test-batch/student/:rollNo error:', err);
+    return res.status(500).json({ error: 'Failed to load student profile' });
+  }
+});
+
+/* =========================================================
    TEST BATCH MOBILE STUDENT MARKS / ATTENDANCE
    These endpoints are read-only student endpoints used by
    the Flutter Test Batch dashboard.
@@ -8597,11 +8640,12 @@ app.get('/test-batch/marks/:rollNo', async (req,res) => {
     }
 
     const student = await pool.query(
-      'SELECT roll_no FROM test_batch_students WHERE UPPER(TRIM(roll_no))=UPPER(TRIM($1))',
+      'SELECT roll_no FROM public.students WHERE UPPER(TRIM(roll_no))=UPPER(TRIM($1)) ' +
+      'UNION ALL SELECT roll_no FROM public.test_batch_students WHERE UPPER(TRIM(roll_no))=UPPER(TRIM($1)) LIMIT 1',
       [roll]
     );
     if (student.rows.length === 0) {
-      return res.status(404).json({ error:'Test Batch student not found' });
+      return res.status(404).json({ error:'Student not found' });
     }
 
     const result = await pool.query(
