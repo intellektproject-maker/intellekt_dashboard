@@ -8591,7 +8591,7 @@ app.get('/test-batch/student/:roll_no', async (req,res) => {
 app.get('/test-batch/student/:rollNo', async (req, res) => {
   try {
     const roll = String(req.params.rollNo || '').toUpperCase().trim();
-    if (!/^(?:IAT|(?:\\d{2,4})?IA)\\d{3,}$/.test(roll)) {
+    if (!/^(?:IAT|(?:\d{2,4})?IA)\d{3,}$/.test(roll)) {
       return res.status(400).json({ error: 'Invalid student roll number' });
     }
 
