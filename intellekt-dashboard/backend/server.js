@@ -8108,19 +8108,15 @@ app.get('/test-batch/students/next-roll', requireTestBatchAttendanceMarksAccess,
 
 app.get('/test-batch/students', requireTestBatchAttendanceMarksAccess, async (req, res) => {
   try {
-    await syncRegularStudentsToTestBatch();
-    const { search, seriesId, class: className } = req.query;
+    // This app uses existing IA records in public.students.
+    // Do not sync/copy them into test_batch_students or require test_series.
+    const { search, class: className } = req.query;
     const values = [];
-    let where = `WHERE UPPER(TRIM(s.roll_no)) ~ '^(?:[0-9]{2,4})?IA[0-9]{3,}$'`;
-
-    if (seriesId) {
-      values.push(Number(seriesId));
-      where += ' AND s.test_series_id = $' + values.length;
-    }
+    let where = "WHERE UPPER(TRIM(s.roll_no)) ~ '^(?:[0-9]{2,4})?IA[0-9]{3,}$'";
 
     if (className) {
       values.push(String(className).trim());
-      where += ' AND s.class = $' + values.length;
+      where += ' AND TRIM(s.class) = TRIM($' + values.length + ')';
     }
 
     if (search) {
@@ -8129,44 +8125,39 @@ app.get('/test-batch/students', requireTestBatchAttendanceMarksAccess, async (re
     }
 
     const result = await pool.query(
-      'SELECT s.roll_no,s.name,s.class,s.board,s.mode_of_education,s.phone,s.email,s.school_name,s.subjects,' +
-      's.date_of_birth,s.academic_year_from,s.academic_year_to,s.parent_name,s.secondary_contact,s.reference,' +
-      's.created_at,s.updated_at,s.test_series_id,ts.name AS test_series_name ' +
-      'FROM test_batch_students s JOIN test_series ts ON ts.id=s.test_series_id ' +
-      where + ' ORDER BY s.roll_no ASC',
+      'SELECT s.roll_no, s.name, s.class, s.board, ' +
+      "COALESCE(STRING_AGG(DISTINCT TRIM(sub.subject_name), ', ' ORDER BY TRIM(sub.subject_name)), '') AS subjects, " +
+      'NULL::integer AS test_series_id, NULL::text AS test_series_name ' +
+      'FROM public.students s ' +
+      'LEFT JOIN public.student_subjects ss ON UPPER(TRIM(ss.roll_no)) = UPPER(TRIM(s.roll_no)) ' +
+      'LEFT JOIN public.subjects sub ON sub.subject_id = ss.subject_id ' +
+      where +
+      ' GROUP BY s.roll_no, s.name, s.class, s.board ' +
+      ' ORDER BY s.roll_no ASC',
       values
     );
 
     const classValues = [];
-    let classWhere = 'WHERE 1=1';
-
-    if (seriesId) {
-      classValues.push(Number(seriesId));
-      classWhere += ' AND s.test_series_id = $' + classValues.length;
-    }
-
+    let classWhere = "WHERE UPPER(TRIM(s.roll_no)) ~ '^(?:[0-9]{2,4})?IA[0-9]{3,}$'";
     if (search) {
       classValues.push('%' + String(search).trim() + '%');
       classWhere += ' AND (s.roll_no ILIKE $' + classValues.length + ' OR s.name ILIKE $' + classValues.length + ')';
     }
-
     const classResult = await pool.query(
-      'SELECT DISTINCT TRIM(s.class) AS class FROM test_batch_students s ' +
+      'SELECT DISTINCT TRIM(s.class) AS class FROM public.students s ' +
       classWhere +
       " AND s.class IS NOT NULL AND TRIM(s.class) <> '' " +
       'ORDER BY TRIM(s.class) ASC',
       classValues
     );
 
-    res.json({
+    return res.json({
       students: result.rows,
-      available_classes: classResult.rows
-        .map((row) => String(row.class).trim())
-        .filter(Boolean)
+      available_classes: classResult.rows.map((row) => String(row.class).trim()).filter(Boolean)
     });
   } catch (err) {
     console.error('GET /test-batch/students error:', err);
-    res.status(500).json({ error: 'Failed to fetch Test Batch students' });
+    return res.status(500).json({ error: 'Failed to fetch Test Batch students' });
   }
 });
 
