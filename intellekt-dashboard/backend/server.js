@@ -6469,6 +6469,266 @@ function marksComputedFields(row) {
   return { ...row, percentage:Number(percentage.toFixed(2)), result_status:percentage >= 40 ? 'Pass' : 'Fail' };
 }
 
+/* =========================================================
+   SUBJECT-BASED TEST BATCH POSTING
+   Uses the additive subject_based_flow columns and registration table.
+========================================================= */
+
+app.get('/test-batch/subject-tests', requireTestBatchAttendanceMarksAccess, async (req, res) => {
+  try {
+    const result = await pool.query(
+      `SELECT t.id, t.test_code, t.subject_name, t.total_marks,
+              t.class_name AS class, t.board, t.portion,
+              t.duration_hours, t.test_date_from, t.test_date_to,
+              t.status, t.created_at, t.updated_at,
+              COUNT(r.id)::INTEGER AS registration_count
+       FROM public.test_batch_tests t
+       LEFT JOIN public.test_batch_test_registrations r
+         ON UPPER(TRIM(r.test_code)) = UPPER(TRIM(t.test_code))
+       WHERE t.subject_based_flow = TRUE
+       GROUP BY t.id
+       ORDER BY t.created_at DESC, t.test_code ASC`
+    );
+    res.json({ tests: result.rows });
+  } catch (error) {
+    console.error('GET /test-batch/subject-tests error:', error);
+    res.status(500).json({ error: 'Unable to load subject-based posted tests.' });
+  }
+});
+
+app.post('/test-batch/subject-tests', requireTestBatchAttendanceMarksAccess, async (req, res) => {
+  try {
+    const body = req.body || {};
+    const testCode = String(body.test_code || '').trim().toUpperCase();
+    const subject = String(body.subject || body.subject_name || '').trim();
+    const className = String(body.class || body.class_name || '').trim();
+    const board = String(body.board || '').trim();
+    const marks = Number(body.total_marks);
+    const hours = Number(body.duration_hours);
+    const portion = String(body.portions ?? body.portion ?? '').trim();
+    const from = body.test_date_from ? String(body.test_date_from).trim() : null;
+    const to = body.test_date_to ? String(body.test_date_to).trim() : null;
+
+    if (!testCode || !['Mathematics', 'Physics'].includes(subject) ||
+        !className || !board || !portion || !Number.isFinite(marks) || marks <= 0 ||
+        !Number.isFinite(hours) || hours <= 0) {
+      return res.status(400).json({
+        error: 'Test code, subject, total marks, class, board, portions and duration in hours are required.'
+      });
+    }
+    if (subject === 'Mathematics') {
+      if (!from || !to || !/^\d{4}-\d{2}-\d{2}$/.test(from) ||
+          !/^\d{4}-\d{2}-\d{2}$/.test(to) || to < from) {
+        return res.status(400).json({ error: 'Mathematics requires a valid date range (from and to).' });
+      }
+    } else if (from || to) {
+      return res.status(400).json({ error: 'Physics does not use a test date range.' });
+    }
+
+    const result = await pool.query(
+      `INSERT INTO public.test_batch_tests
+         (test_code, test_series_id, subject_name, test_date, writing_date,
+          slot_start, slot_end, duration_minutes, total_marks, portion, chapter,
+          application_open_date, application_close_date, writing_close_date,
+          status, created_by, class_name, board, test_date_from, test_date_to,
+          duration_hours, subject_based_flow)
+       VALUES
+         ($1, NULL, $2, NULL, NULL, NULL, NULL, $3, $4, $5, NULL,
+          NULL, NULL, NULL, 'Scheduled', $6, $7, $8, $9, $10, $11, TRUE)
+       RETURNING id, test_code, subject_name, total_marks, class_name AS class,
+                 board, portion, duration_hours, test_date_from, test_date_to,
+                 status, created_at, updated_at`,
+      [testCode, subject, Math.round(hours * 60), marks, portion,
+       req.testBatchAdminId || null, className, board, from, to, hours]
+    );
+    res.status(201).json({ message: 'Test posted successfully.', test: result.rows[0] });
+  } catch (error) {
+    console.error('POST /test-batch/subject-tests error:', error);
+    if (error.code === '23505') {
+      return res.status(409).json({ error: 'This test code already exists. Enter a unique test code.' });
+    }
+    res.status(500).json({ error: 'Unable to post test.', details: error.message });
+  }
+});
+
+app.put('/test-batch/subject-tests/:testCode', requireTestBatchAttendanceMarksAccess, async (req, res) => {
+  try {
+    const oldCode = String(req.params.testCode || '').trim().toUpperCase();
+    const body = req.body || {};
+    const testCode = String(body.test_code || oldCode).trim().toUpperCase();
+    const subject = String(body.subject || body.subject_name || '').trim();
+    const className = String(body.class || body.class_name || '').trim();
+    const board = String(body.board || '').trim();
+    const marks = Number(body.total_marks);
+    const hours = Number(body.duration_hours);
+    const portion = String(body.portions ?? body.portion ?? '').trim();
+    const from = body.test_date_from ? String(body.test_date_from).trim() : null;
+    const to = body.test_date_to ? String(body.test_date_to).trim() : null;
+
+    if (!testCode || !['Mathematics', 'Physics'].includes(subject) ||
+        !className || !board || !portion || !Number.isFinite(marks) || marks <= 0 ||
+        !Number.isFinite(hours) || hours <= 0) {
+      return res.status(400).json({ error: 'Complete all required test details.' });
+    }
+    if (subject === 'Mathematics') {
+      if (!from || !to || !/^\d{4}-\d{2}-\d{2}$/.test(from) ||
+          !/^\d{4}-\d{2}-\d{2}$/.test(to) || to < from) {
+        return res.status(400).json({ error: 'Mathematics requires a valid date range.' });
+      }
+    } else if (from || to) {
+      return res.status(400).json({ error: 'Physics does not use a test date range.' });
+    }
+
+    const result = await pool.query(
+      `UPDATE public.test_batch_tests
+       SET test_code=$1, subject_name=$2, duration_minutes=$3, total_marks=$4,
+           portion=$5, class_name=$6, board=$7, test_date_from=$8,
+           test_date_to=$9, duration_hours=$10, updated_at=CURRENT_TIMESTAMP
+       WHERE UPPER(TRIM(test_code))=UPPER(TRIM($11))
+         AND subject_based_flow=TRUE
+       RETURNING id, test_code, subject_name, total_marks, class_name AS class,
+                 board, portion, duration_hours, test_date_from, test_date_to,
+                 status, created_at, updated_at`,
+      [testCode, subject, Math.round(hours * 60), marks, portion,
+       className, board, from, to, hours, oldCode]
+    );
+    if (!result.rows.length) return res.status(404).json({ error: 'Posted test not found.' });
+    res.json({ message: 'Posted test updated successfully.', test: result.rows[0] });
+  } catch (error) {
+    console.error('PUT /test-batch/subject-tests/:testCode error:', error);
+    if (error.code === '23505') return res.status(409).json({ error: 'Test code already exists.' });
+    res.status(500).json({ error: 'Unable to update posted test.', details: error.message });
+  }
+});
+
+app.get('/test-batch/subject-tests/student/:rollNo', async (req, res) => {
+  try {
+    const rollNo = String(req.params.rollNo || '').trim().toUpperCase();
+    const studentResult = await pool.query(
+      `SELECT s.roll_no, s.class, s.board,
+              COALESCE(STRING_AGG(DISTINCT LOWER(TRIM(sub.subject_name)), ','), '') AS subjects
+       FROM public.students s
+       LEFT JOIN public.student_subjects ss
+         ON UPPER(TRIM(ss.roll_no))=UPPER(TRIM(s.roll_no))
+       LEFT JOIN public.subjects sub ON sub.subject_id=ss.subject_id
+       WHERE UPPER(TRIM(s.roll_no))=UPPER(TRIM($1))
+       GROUP BY s.roll_no, s.class, s.board
+       LIMIT 1`,
+      [rollNo]
+    );
+    if (!studentResult.rows.length) return res.status(404).json({ error: 'Student not found.' });
+    const student = studentResult.rows[0];
+    const subjectList = String(student.subjects || '').split(',').filter(Boolean);
+
+    const testsResult = await pool.query(
+      `SELECT t.id, t.test_code, t.subject_name, t.total_marks,
+              t.class_name AS class, t.board, t.portion, t.duration_hours,
+              t.test_date_from, t.test_date_to, t.status,
+              r.test_date AS registered_test_date,
+              (r.id IS NOT NULL) AS is_registered,
+              ARRAY(
+                SELECT TO_CHAR(r2.test_date, 'YYYY-MM-DD')
+                FROM public.test_batch_test_registrations r2
+                WHERE UPPER(TRIM(r2.roll_no))=UPPER(TRIM($1))
+                ORDER BY r2.test_date
+              ) AS booked_dates
+       FROM public.test_batch_tests t
+       LEFT JOIN public.test_batch_test_registrations r
+         ON UPPER(TRIM(r.roll_no))=UPPER(TRIM($1))
+        AND UPPER(TRIM(r.test_code))=UPPER(TRIM(t.test_code))
+       WHERE t.subject_based_flow=TRUE
+         AND LOWER(TRIM(t.class_name))=LOWER(TRIM($2))
+         AND LOWER(REGEXP_REPLACE(t.board, '[^a-zA-Z]', '', 'g'))=
+             LOWER(REGEXP_REPLACE($3, '[^a-zA-Z]', '', 'g'))
+         AND t.status NOT IN ('Cancelled','Completed','Returned')
+       ORDER BY t.created_at DESC, t.test_code ASC`,
+      [rollNo, String(student.class || ''), String(student.board || '')]
+    );
+
+    const eligible = testsResult.rows.filter(test => {
+      const subject = String(test.subject_name || '').trim().toLowerCase();
+      return subjectList.includes(subject) || subjectList.includes('both');
+    });
+    res.json({ tests: eligible.map(test => ({ ...test, new_rule: true })) });
+  } catch (error) {
+    console.error('GET /test-batch/subject-tests/student/:rollNo error:', error);
+    res.status(500).json({ error: 'Unable to load available tests.' });
+  }
+});
+
+app.post('/test-batch/subject-tests/:testCode/register', async (req, res) => {
+  try {
+    const rollNo = String(req.body?.roll_no || '').trim().toUpperCase();
+    const testCode = String(req.params.testCode || '').trim().toUpperCase();
+    const testDate = String(req.body?.test_date || '').trim();
+    if (!rollNo || !/^\d{4}-\d{2}-\d{2}$/.test(testDate)) {
+      return res.status(400).json({ error: 'Roll number and a valid test date are required.' });
+    }
+
+    const studentResult = await pool.query(
+      `SELECT s.roll_no, s.class, s.board,
+              COALESCE(STRING_AGG(DISTINCT LOWER(TRIM(sub.subject_name)), ','), '') AS subjects
+       FROM public.students s
+       LEFT JOIN public.student_subjects ss
+         ON UPPER(TRIM(ss.roll_no))=UPPER(TRIM(s.roll_no))
+       LEFT JOIN public.subjects sub ON sub.subject_id=ss.subject_id
+       WHERE UPPER(TRIM(s.roll_no))=UPPER(TRIM($1))
+       GROUP BY s.roll_no, s.class, s.board
+       LIMIT 1`,
+      [rollNo]
+    );
+    if (!studentResult.rows.length) return res.status(404).json({ error: 'Student not found.' });
+    const student = studentResult.rows[0];
+
+    const testResult = await pool.query(
+      `SELECT test_code, subject_name, class_name, board,
+              test_date_from, test_date_to, status
+       FROM public.test_batch_tests
+       WHERE UPPER(TRIM(test_code))=UPPER(TRIM($1))
+         AND subject_based_flow=TRUE
+       LIMIT 1`,
+      [testCode]
+    );
+    if (!testResult.rows.length) return res.status(404).json({ error: 'Test not found.' });
+    const test = testResult.rows[0];
+
+    if (String(student.class || '').trim().toLowerCase() !== String(test.class_name || '').trim().toLowerCase() ||
+        normalizeTestBatchBoard(student.board) !== normalizeTestBatchBoard(test.board)) {
+      return res.status(403).json({ error: 'This test is not available for your class and board.' });
+    }
+    const studentSubjects = String(student.subjects || '').split(',').filter(Boolean);
+    const subject = String(test.subject_name || '').trim().toLowerCase();
+    if (!studentSubjects.includes(subject) && !studentSubjects.includes('both')) {
+      return res.status(403).json({ error: 'You have not opted for this subject.' });
+    }
+    if (['Cancelled','Completed','Returned'].includes(test.status)) {
+      return res.status(400).json({ error: 'This test is no longer available for registration.' });
+    }
+    if (subject === 'mathematics' &&
+        (!test.test_date_from || !test.test_date_to ||
+         testDate < String(test.test_date_from).slice(0,10) ||
+         testDate > String(test.test_date_to).slice(0,10))) {
+      return res.status(400).json({ error: 'Choose a date within the Mathematics test date range.' });
+    }
+
+    const result = await pool.query(
+      `INSERT INTO public.test_batch_test_registrations (roll_no, test_code, test_date)
+       VALUES ($1, $2, $3)
+       RETURNING id, roll_no, test_code, test_date, registered_at`,
+      [rollNo, test.test_code, testDate]
+    );
+    res.status(201).json({ message: 'Registration completed.', registration: result.rows[0] });
+  } catch (error) {
+    console.error('POST /test-batch/subject-tests/:testCode/register error:', error);
+    if (error.code === '23505') {
+      return res.status(409).json({
+        error: 'You have already registered for a test on this date, or for this test.'
+      });
+    }
+    res.status(500).json({ error: 'Unable to register for this test.', details: error.message });
+  }
+});
+
 app.get('/test-batch/tests', requireTestBatchAttendanceMarksAccess, async (req,res) => {
   try {
     const { seriesId, search, status, from, to } = req.query;
