@@ -547,6 +547,7 @@ app.get('/marks/:roll', async (req, res) => {
         m.updated_by, m.updated_by_name, m.updated_at,
         COALESCE(m.total_marks, t.total_marks) AS total_marks,
         t.test_date,
+        t.portion,
         t.subject_id,
         t.chapter,
         CASE
