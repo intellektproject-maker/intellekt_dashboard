@@ -17,7 +17,7 @@ ALTER TABLE public.test_batch_tests
 
 CREATE UNIQUE INDEX IF NOT EXISTS
   uq_test_batch_tests_test_code_case_insensitive
-ON public.test_batch_tests (LOWER(TRIM(test_code)));
+ON public.test_batch_tests (LOWER(TRIM(test_code)))\nWHERE subject_based_flow = TRUE;
 
 CREATE INDEX IF NOT EXISTS
   idx_test_batch_tests_subject_class_board
