@@ -6469,6 +6469,14 @@ function marksComputedFields(row) {
   return { ...row, percentage:Number(percentage.toFixed(2)), result_status:percentage >= 40 ? 'Pass' : 'Fail' };
 }
 
+function normalizeSubjectForSubjectTests(value) {
+  const subject = String(value || '').trim().toLowerCase();
+  if (subject === 'both') return 'both';
+  if (subject.includes('math')) return 'mathematics';
+  if (subject.includes('phys')) return 'physics';
+  return subject;
+}
+
 /* =========================================================
    SUBJECT-BASED TEST BATCH POSTING
    Uses the additive subject_based_flow columns and registration table.
@@ -6618,7 +6626,7 @@ app.get('/test-batch/subject-tests/student/:rollNo', async (req, res) => {
     );
     if (!studentResult.rows.length) return res.status(404).json({ error: 'Student not found.' });
     const student = studentResult.rows[0];
-    const subjectList = String(student.subjects || '').split(',').filter(Boolean);
+    const subjectList = String(student.subjects || '').split(',').filter(Boolean).map(normalizeSubjectForSubjectTests);
 
     const testsResult = await pool.query(
       `SELECT t.id, t.test_code, t.subject_name, t.total_marks,
