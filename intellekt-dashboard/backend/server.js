@@ -8590,39 +8590,60 @@ app.get('/test-batch/student/:roll_no', async (req,res) => {
 ========================================================= */
 app.get('/test-batch/student/:rollNo', async (req, res) => {
   try {
+    await ensureRecordAuditSchema();
     const roll = String(req.params.rollNo || '').toUpperCase().trim();
     if (!/^(?:IAT|(?:\d{2,4})?IA)\d{3,}$/.test(roll)) {
       return res.status(400).json({ error: 'Invalid student roll number' });
     }
 
-    // Existing IA students are already provisioned in public.students.
-    const existingStudent = await pool.query(
+    let student = await pool.query(
       'SELECT roll_no, name, class, board FROM public.students WHERE UPPER(TRIM(roll_no)) = UPPER(TRIM($1)) LIMIT 1',
       [roll]
     );
-    if (existingStudent.rows.length > 0) {
-      return res.json({
-        ...existingStudent.rows[0],
-        test_series_name: null
-      });
+    if (student.rows.length === 0) {
+      student = await pool.query(
+        'SELECT roll_no, name, class, board FROM public.test_batch_students WHERE UPPER(TRIM(roll_no)) = UPPER(TRIM($1)) LIMIT 1',
+        [roll]
+      );
+    }
+    if (student.rows.length === 0) {
+      return res.status(404).json({ error: 'Student not found' });
     }
 
-    // Retain compatibility with students created in the separate Test Batch table.
-    const testBatchStudent = await pool.query(
-      'SELECT roll_no, name, class, board FROM public.test_batch_students WHERE UPPER(TRIM(roll_no)) = UPPER(TRIM($1)) LIMIT 1',
+    const marksResult = await pool.query(
+      'SELECT m.id,m.test_code,m.subject_name,m.total_marks,m.marks_obtained,m.comments,m.created_at,m.entered_by,m.entered_by_name,m.entered_at,m.updated_by,m.updated_by_name,m.updated_at,t.portion ' +
+      'FROM test_batch_marks m ' +
+      'LEFT JOIN test_batch_tests t ON UPPER(TRIM(t.test_code))=UPPER(TRIM(m.test_code)) ' +
+      'WHERE UPPER(TRIM(m.roll_no))=UPPER(TRIM($1)) ' +
+      'ORDER BY m.created_at DESC,m.id DESC',
       [roll]
     );
-    if (testBatchStudent.rows.length > 0) {
-      return res.json({
-        ...testBatchStudent.rows[0],
-        test_series_name: null
-      });
-    }
 
-    return res.status(404).json({ error: 'Student not found' });
+    const attendanceResult = await pool.query(
+      'SELECT a.id,a.attendance_date,a.status,a.marked_by,a.marked_by_name,a.marked_at,a.edited_by,a.edited_by_name,a.edited_at,a.test_code, ' +
+      '(SELECT t.subject_name FROM test_batch_tests t WHERE UPPER(TRIM(t.test_code))=UPPER(TRIM(a.test_code)) LIMIT 1) AS subject_name ' +
+      'FROM test_batch_attendance a ' +
+      'WHERE UPPER(TRIM(a.roll_no))=UPPER(TRIM($1)) ' +
+      'AND EXISTS (SELECT 1 FROM test_batch_registrations tr ' +
+      'WHERE UPPER(TRIM(tr.roll_no))=UPPER(TRIM(a.roll_no)) ' +
+      'AND tr.writing_date=a.attendance_date ' +
+      'AND UPPER(TRIM(tr.test_code))=UPPER(TRIM(a.test_code)) AND tr.status=\'Registered\') ' +
+      'ORDER BY a.attendance_date DESC,a.id DESC LIMIT 100',
+      [roll]
+    );
+
+    const attendance = attendanceResult.rows;
+    const total = attendance.length;
+    const present = attendance.filter((row) => row.status === 'Present').length;
+    return res.json({
+      student: { ...student.rows[0], test_series_name: null },
+      marks: marksResult.rows.map(marksComputedFields),
+      attendance,
+      attendancePercentage: total ? (present / total) * 100 : 0
+    });
   } catch (err) {
     console.error('GET /test-batch/student/:rollNo error:', err);
-    return res.status(500).json({ error: 'Failed to load student profile' });
+    return res.status(500).json({ error: 'Failed to load Test Batch student data' });
   }
 });
 
