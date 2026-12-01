@@ -8125,9 +8125,10 @@ app.get('/test-batch/students', requireTestBatchAttendanceMarksAccess, async (re
     }
 
     const result = await pool.query(
-      'SELECT s.roll_no, s.name, s.class, s.board, s.subjects, ' +
-      'NULL::integer AS test_series_id, NULL::text AS test_series_name ' +
+      'SELECT s.roll_no, s.name, s.class, s.board, s.subjects, s.test_series_id, ' +
+      'ts.name AS test_series_name ' +
       'FROM public.test_batch_students s ' +
+      'LEFT JOIN public.test_series ts ON ts.id = s.test_series_id ' +
       where +
       ' ORDER BY s.roll_no ASC',
       values
