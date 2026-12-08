@@ -378,6 +378,10 @@ export default function TestBatchTestManagement({ initialSection = "", standalon
         test_code: test.test_code || "",
         test_series_id: String(test.test_series_id || ""),
         subject_name: test.subject_name || "",
+        test_date: dateOnly(test.test_date),
+        writing_date: dateOnly(test.writing_date),
+        slot_start: String(test.slot_start || "").slice(0, 5),
+        slot_end: String(test.slot_end || "").slice(0, 5),
         duration_minutes: test.duration_minutes || "",
         total_marks: test.total_marks || "",
         portion: test.portion || "",
@@ -428,6 +432,10 @@ export default function TestBatchTestManagement({ initialSection = "", standalon
         test_code: form.test_code.trim().toUpperCase(),
         test_series_id: Number(form.test_series_id),
         subject_name: form.subject_name.trim(),
+        test_date: form.test_date || null,
+        writing_date: form.writing_date || null,
+        slot_start: form.slot_start || null,
+        slot_end: form.slot_end || null,
         duration_minutes: Number(form.duration_minutes),
         total_marks: Number(form.total_marks),
         portion: form.portion.trim(),
@@ -1875,6 +1883,46 @@ export default function TestBatchTestManagement({ initialSection = "", standalon
                   onChange={(e) => updateSchedule("duration_minutes", e.target.value)}
                   readOnly={Boolean(parseTestBatchCode(scheduleForm.test_code))}
                   className="block w-full border rounded-lg px-4 py-3 mt-1 read-only:bg-gray-100"
+                />
+              </label>
+
+              <label className="text-sm text-gray-600">
+                Test Date
+                <input
+                  type="date"
+                  value={scheduleForm.test_date}
+                  onChange={(e) => updateSchedule("test_date", e.target.value)}
+                  className="block w-full border rounded-lg px-4 py-3 mt-1"
+                />
+              </label>
+
+              <label className="text-sm text-gray-600">
+                Writing Date
+                <input
+                  type="date"
+                  value={scheduleForm.writing_date}
+                  onChange={(e) => updateSchedule("writing_date", e.target.value)}
+                  className="block w-full border rounded-lg px-4 py-3 mt-1"
+                />
+              </label>
+
+              <label className="text-sm text-gray-600">
+                Slot Start
+                <input
+                  type="time"
+                  value={scheduleForm.slot_start}
+                  onChange={(e) => updateSchedule("slot_start", e.target.value)}
+                  className="block w-full border rounded-lg px-4 py-3 mt-1"
+                />
+              </label>
+
+              <label className="text-sm text-gray-600">
+                Slot End
+                <input
+                  type="time"
+                  value={scheduleForm.slot_end}
+                  onChange={(e) => updateSchedule("slot_end", e.target.value)}
+                  className="block w-full border rounded-lg px-4 py-3 mt-1"
                 />
               </label>
 
