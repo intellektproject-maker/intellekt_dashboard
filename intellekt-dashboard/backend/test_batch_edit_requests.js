@@ -32,6 +32,19 @@ function registerTestBatchEditRequestRoutes(app, pool) {
     return result.rows[0] || null;
   };
 
+  function scheduleSnapshotMatches(current, snapshot) {
+    const numericFields = ['test_series_id', 'duration_minutes', 'total_marks'];
+    const dateFields = ['application_open_date', 'application_close_date', 'writing_close_date'];
+    const textFields = ['test_code', 'subject_name', 'portion', 'chapter', 'status'];
+    return numericFields.every((field) =>
+      Number(current[field] ?? 0) === Number(snapshot[field] ?? 0)
+    ) && dateFields.every((field) =>
+      String(current[field] ?? '').slice(0, 10) === String(snapshot[field] ?? '').slice(0, 10)
+    ) && textFields.every((field) =>
+      String(current[field] ?? '').trim() === String(snapshot[field] ?? '').trim()
+    );
+  }
+
   app.post('/test-batch/record-edit-requests', async (req, res) => {
     const facultyId = cleanId(req.body?.facultyId);
     const type = String(req.body?.recordType || '').trim().toLowerCase();
@@ -156,10 +169,7 @@ function registerTestBatchEditRequestRoutes(app, pool) {
         }
         let snapshot;
         try { snapshot = JSON.parse(existing.original_value); } catch { snapshot = null; }
-        const fields = ['test_code','test_series_id','subject_name','duration_minutes','total_marks','portion','chapter','application_open_date','application_close_date','writing_close_date','status'];
-        const unchanged = snapshot && fields.every((field) =>
-          String(test[field] ?? '').slice(0, 10) === String(snapshot[field] ?? '').slice(0, 10)
-        );
+        const unchanged = snapshot && scheduleSnapshotMatches(test, snapshot);
         if (unchanged) {
           return res.status(409).json({ error: 'An approved edit request is already available. Open Edit Schedule to save your changes.' });
         }
@@ -413,8 +423,7 @@ function registerTestBatchEditRequestRoutes(app, pool) {
           return res.status(404).json({ error: 'Test Batch test not found.' });
         }
         const current = currentResult.rows[0];
-        const fields = ['test_code','test_series_id','subject_name','duration_minutes','total_marks','portion','chapter','application_open_date','application_close_date','writing_close_date','status'];
-        const unchanged = fields.every((field) => String(current[field] ?? '').slice(0,10) === String(snapshot[field] ?? '').slice(0,10));
+        const unchanged = scheduleSnapshotMatches(current, snapshot);
         if (!unchanged) {
           // Retire this approved request so the faculty member can submit a fresh
           // request against the current schedule instead of being stuck on it.
