@@ -6,7 +6,7 @@ function registerTestBatchEditRequestRoutes(app, pool) {
     if (!schemaPromise) {
       schemaPromise = pool.query(
         "CREATE TABLE IF NOT EXISTS test_batch_record_edit_requests (" +
-        "id BIGSERIAL PRIMARY KEY, record_type VARCHAR(20) NOT NULL CHECK (record_type IN ('marks','attendance','schedule')), " +
+        "id BIGSERIAL PRIMARY KEY, record_type VARCHAR(20) NOT NULL CHECK (record_type IN ('marks','attendance','schedule','delete_test')), " +
         "roll_no TEXT NOT NULL, student_name TEXT, test_code TEXT, subject_name TEXT, attendance_date DATE, " +
         "original_value TEXT NOT NULL, requested_value TEXT NOT NULL, requested_by TEXT NOT NULL, requested_by_name TEXT, " +
         "status VARCHAR(20) NOT NULL DEFAULT 'Pending' CHECK (status IN ('Pending','Approved','Declined','Applied')), " +
@@ -15,7 +15,7 @@ function registerTestBatchEditRequestRoutes(app, pool) {
       ).then(() => pool.query(
         "ALTER TABLE test_batch_record_edit_requests DROP CONSTRAINT IF EXISTS test_batch_record_edit_requests_record_type_check"
       )).then(() => pool.query(
-        "ALTER TABLE test_batch_record_edit_requests ADD CONSTRAINT test_batch_record_edit_requests_record_type_check CHECK (record_type IN ('marks','attendance','schedule'))"
+        "ALTER TABLE test_batch_record_edit_requests ADD CONSTRAINT test_batch_record_edit_requests_record_type_check CHECK (record_type IN ('marks','attendance','schedule','delete_test'))"
       )).then(() => pool.query(
         "CREATE INDEX IF NOT EXISTS idx_test_batch_edit_requests_status ON test_batch_record_edit_requests(status, created_at DESC)"
       )).catch((err) => { schemaPromise = null; throw err; });
@@ -140,6 +140,42 @@ function registerTestBatchEditRequestRoutes(app, pool) {
     } catch (error) {
       console.error('POST Test Batch edit request error:', error);
       return res.status(500).json({ error: 'Could not submit Test Batch edit request.' });
+    }
+  });
+
+  app.post('/test-batch/record-edit-requests/delete-test', async (req, res) => {
+    const facultyId = cleanId(req.body?.facultyId);
+    const testId = Number(req.body?.test_id);
+    if (!facultyId || isAdmin(facultyId)) return res.status(403).json({ error: 'A valid faculty account is required.' });
+    if (!Number.isInteger(testId) || testId <= 0) return res.status(400).json({ error: 'A valid Test Batch test is required.' });
+    try {
+      await ensureSchema();
+      const faculty = await validFaculty(facultyId);
+      if (!faculty) return res.status(403).json({ error: 'Faculty account was not found.' });
+      const found = await pool.query(
+        "SELECT id,test_code,subject_name,test_series_id FROM test_batch_tests WHERE id=$1 LIMIT 1",
+        [testId]
+      );
+      if (!found.rows.length) return res.status(404).json({ error: 'Test Batch test not found.' });
+      const test = found.rows[0];
+      const existing = await pool.query(
+        "SELECT id FROM test_batch_record_edit_requests WHERE record_type='delete_test' AND roll_no=$1 AND status='Pending' LIMIT 1",
+        ['TEST:' + testId]
+      );
+      if (existing.rows.length) return res.status(409).json({ error: 'A deletion request for this test is already pending admin approval.' });
+      const inserted = await pool.query(
+        "INSERT INTO test_batch_record_edit_requests (record_type,roll_no,student_name,test_code,subject_name,original_value,requested_value,requested_by,requested_by_name) VALUES ('delete_test',$1,'Test deletion request',$2,$3,$4,'DELETE_TEST',$5,$6) RETURNING *",
+        ['TEST:' + testId, test.test_code, test.subject_name, JSON.stringify(test), facultyId, faculty.name]
+      );
+      const message = faculty.name + ' requested deletion of Test Batch test ' + test.test_code + '.';
+      await pool.query(
+        "INSERT INTO faculty_notifications (faculty_id,module_name,message) VALUES ('IG001','record-edit-request',$1),('IG002','record-edit-request',$1)",
+        [message]
+      );
+      return res.status(201).json({ message: 'Test deletion request sent to IG001/IG002 for approval.', request: inserted.rows[0] });
+    } catch (error) {
+      console.error('POST Test Batch test deletion request error:', error);
+      return res.status(500).json({ error: 'Could not submit Test Batch test deletion request.' });
     }
   });
 
@@ -351,6 +387,32 @@ function registerTestBatchEditRequestRoutes(app, pool) {
       );
       if (!pendingResult.rows.length) return res.status(404).json({ error: 'Pending edit request not found.' });
       const pendingRequest = pendingResult.rows[0];
+      if (pendingRequest.record_type === 'delete_test') {
+        let testId = Number(String(pendingRequest.roll_no || '').replace(/^TEST:/, ''));
+        if (!Number.isInteger(testId) || testId <= 0) return res.status(400).json({ error: 'The linked Test Batch test is invalid.' });
+        let nextStatus = 'Declined';
+        if (decision === 'approve') {
+          const deleted = await pool.query(
+            "DELETE FROM test_batch_tests WHERE id=$1 RETURNING id,test_code",
+            [testId]
+          );
+          if (!deleted.rows.length) return res.status(404).json({ error: 'Test Batch test was already deleted or could not be found.' });
+          nextStatus = 'Applied';
+        }
+        const result = await pool.query(
+          "UPDATE test_batch_record_edit_requests SET status=$1,reviewed_by=$2,review_note=$3,reviewed_at=CURRENT_TIMESTAMP,applied_at=CASE WHEN $1='Applied' THEN CURRENT_TIMESTAMP ELSE applied_at END WHERE id=$4 AND status='Pending' RETURNING *",
+          [nextStatus, adminId, note, req.params.id]
+        );
+        if (!result.rows.length) return res.status(404).json({ error: 'Pending deletion request not found.' });
+        const request = result.rows[0];
+        await pool.query(
+          "INSERT INTO faculty_notifications (faculty_id,module_name,message) VALUES ($1,'record-edit-result',$2)",
+          [request.requested_by, decision === 'approve'
+            ? 'Your Test Batch test deletion request #' + request.id + ' was approved and the test was deleted by ' + adminId + '.'
+            : 'Your Test Batch test deletion request #' + request.id + ' was declined by ' + adminId + '.']
+        );
+        return res.json({ message: decision === 'approve' ? 'Test deletion approved and test deleted.' : 'Test deletion request declined.', request });
+      }
       let refreshedSnapshot = pendingRequest.original_value;
       if (decision === 'approve' && pendingRequest.record_type === 'schedule') {
         const testId = Number(String(pendingRequest.roll_no || '').replace(/^TEST:/, ''));
