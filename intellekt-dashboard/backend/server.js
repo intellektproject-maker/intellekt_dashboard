@@ -7133,7 +7133,7 @@ app.post('/test-batch/tests/:testCode/register', async (req,res) => {
   }
 });
 
-app.delete('/test-batch/tests/:id', requireTestBatchAttendanceMarksAccess, async (req,res) => {
+app.delete('/test-batch/tests/:id', requireTestBatchAdmin, async (req,res) => {
   try {
     const result=await pool.query('DELETE FROM test_batch_tests WHERE id=$1 RETURNING id,test_code',[Number(req.params.id)]);
     if(!result.rows.length)return res.status(404).json({error:'Test Batch test not found'});
