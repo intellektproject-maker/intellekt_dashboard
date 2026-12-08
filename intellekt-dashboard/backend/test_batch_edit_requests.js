@@ -315,10 +315,29 @@ function registerTestBatchEditRequestRoutes(app, pool) {
     if (!['approve', 'decline'].includes(decision)) return res.status(400).json({ error: 'decision must be approve or decline.' });
     try {
       await ensureSchema();
+      const pendingResult = await pool.query(
+        "SELECT * FROM test_batch_record_edit_requests WHERE id=$1 AND status='Pending' LIMIT 1",
+        [req.params.id]
+      );
+      if (!pendingResult.rows.length) return res.status(404).json({ error: 'Pending edit request not found.' });
+      const pendingRequest = pendingResult.rows[0];
+      let refreshedSnapshot = pendingRequest.original_value;
+      if (decision === 'approve' && pendingRequest.record_type === 'schedule') {
+        const testId = Number(String(pendingRequest.roll_no || '').replace(/^TEST:/, ''));
+        if (!Number.isInteger(testId) || testId <= 0) {
+          return res.status(400).json({ error: 'The linked Test Batch test is invalid.' });
+        }
+        const currentTest = await pool.query(
+          "SELECT id,test_code,test_series_id,subject_name,duration_minutes,total_marks,portion,chapter,application_open_date,application_close_date,writing_close_date,status FROM test_batch_tests WHERE id=$1 LIMIT 1",
+          [testId]
+        );
+        if (!currentTest.rows.length) return res.status(404).json({ error: 'Test Batch test not found.' });
+        refreshedSnapshot = JSON.stringify(currentTest.rows[0]);
+      }
       const result = await pool.query(
-        "UPDATE test_batch_record_edit_requests SET status=$1,reviewed_by=$2,review_note=$3,reviewed_at=CURRENT_TIMESTAMP " +
-        "WHERE id=$4 AND status='Pending' RETURNING *",
-        [decision === 'approve' ? 'Approved' : 'Declined', adminId, note, req.params.id]
+        "UPDATE test_batch_record_edit_requests SET status=$1,reviewed_by=$2,review_note=$3,reviewed_at=CURRENT_TIMESTAMP,original_value=$4 " +
+        "WHERE id=$5 AND status='Pending' RETURNING *",
+        [decision === 'approve' ? 'Approved' : 'Declined', adminId, note, refreshedSnapshot, req.params.id]
       );
       if (!result.rows.length) return res.status(404).json({ error: 'Pending edit request not found.' });
       const request = result.rows[0];
@@ -377,8 +396,14 @@ function registerTestBatchEditRequestRoutes(app, pool) {
         const fields = ['test_code','test_series_id','subject_name','duration_minutes','total_marks','portion','chapter','application_open_date','application_close_date','writing_close_date','status'];
         const unchanged = fields.every((field) => String(current[field] ?? '').slice(0,10) === String(snapshot[field] ?? '').slice(0,10));
         if (!unchanged) {
-          await client.query('ROLLBACK');
-          return res.status(409).json({ error: 'This test schedule changed after the request. Submit a new request.' });
+          // Retire this approved request so the faculty member can submit a fresh
+          // request against the current schedule instead of being stuck on it.
+          await client.query(
+            "UPDATE test_batch_record_edit_requests SET status='Stale',review_note='Test schedule changed after approval.' WHERE id=$1",
+            [request.id]
+          );
+          await client.query('COMMIT');
+          return res.status(409).json({ error: 'This test schedule changed after approval. The old approval is closed; submit a new edit request.' });
         }
         const series = await client.query('SELECT id FROM test_series WHERE id=$1 LIMIT 1', [Number(form.test_series_id)]);
         if (!series.rows.length) {
