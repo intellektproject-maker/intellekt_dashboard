@@ -145,11 +145,31 @@ function registerTestBatchEditRequestRoutes(app, pool) {
       );
       if (!testResult.rows.length) return res.status(404).json({ error: 'Test Batch test not found.' });
       const test = testResult.rows[0];
-      const pending = await pool.query(
-        "SELECT id,status FROM test_batch_record_edit_requests WHERE record_type='schedule' AND roll_no=$1 AND status IN ('Pending','Approved') LIMIT 1",
+      const existingResult = await pool.query(
+        "SELECT * FROM test_batch_record_edit_requests WHERE record_type='schedule' AND roll_no=$1 AND status IN ('Pending','Approved') ORDER BY created_at DESC LIMIT 1",
         ['TEST:' + testId]
       );
-      if (pending.rows.length) return res.status(409).json({ error: 'A schedule edit request for this test is already pending or approved.' });
+      if (existingResult.rows.length) {
+        const existing = existingResult.rows[0];
+        if (existing.status === 'Pending') {
+          return res.status(409).json({ error: 'A schedule edit request for this test is already pending admin approval.' });
+        }
+        let snapshot;
+        try { snapshot = JSON.parse(existing.original_value); } catch { snapshot = null; }
+        const fields = ['test_code','test_series_id','subject_name','duration_minutes','total_marks','portion','chapter','application_open_date','application_close_date','writing_close_date','status'];
+        const unchanged = snapshot && fields.every((field) =>
+          String(test[field] ?? '').slice(0, 10) === String(snapshot[field] ?? '').slice(0, 10)
+        );
+        if (unchanged) {
+          return res.status(409).json({ error: 'An approved edit request is already available. Open Edit Schedule to save your changes.' });
+        }
+        // The approved request no longer matches the live test. Close it using
+        // an allowed status so the faculty member can submit a fresh request.
+        await pool.query(
+          "UPDATE test_batch_record_edit_requests SET status='Declined',review_note='Approval expired because the test schedule changed. A new request may be submitted.' WHERE id=$1 AND status='Approved'",
+          [existing.id]
+        );
+      }
       const inserted = await pool.query(
         "INSERT INTO test_batch_record_edit_requests (record_type,roll_no,student_name,test_code,subject_name,original_value,requested_value,requested_by,requested_by_name) VALUES ('schedule',$1,'Test schedule',$2,$3,$4,'EDIT_SCHEDULE',$5,$6) RETURNING *",
         ['TEST:' + testId, test.test_code, test.subject_name, JSON.stringify(test), facultyId, faculty.name]
@@ -399,7 +419,7 @@ function registerTestBatchEditRequestRoutes(app, pool) {
           // Retire this approved request so the faculty member can submit a fresh
           // request against the current schedule instead of being stuck on it.
           await client.query(
-            "UPDATE test_batch_record_edit_requests SET status='Stale',review_note='Test schedule changed after approval.' WHERE id=$1",
+            "UPDATE test_batch_record_edit_requests SET status='Declined',review_note='Approval expired because the test schedule changed. A new request may be submitted.' WHERE id=$1",
             [request.id]
           );
           await client.query('COMMIT');
