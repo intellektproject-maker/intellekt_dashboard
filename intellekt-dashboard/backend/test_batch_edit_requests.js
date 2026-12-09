@@ -397,10 +397,11 @@ function registerTestBatchEditRequestRoutes(app, pool) {
             [testId]
           );
           if (!deleted.rows.length) return res.status(404).json({ error: 'Test Batch test was already deleted or could not be found.' });
-          nextStatus = 'Applied';
+          // Keep the reviewed request visible as Approved after deletion.
+          nextStatus = 'Approved';
         }
         const result = await pool.query(
-          "UPDATE test_batch_record_edit_requests SET status=$1,reviewed_by=$2,review_note=$3,reviewed_at=CURRENT_TIMESTAMP,applied_at=CASE WHEN $1='Applied' THEN CURRENT_TIMESTAMP ELSE applied_at END WHERE id=$4 AND status='Pending' RETURNING *",
+          "UPDATE test_batch_record_edit_requests SET status=$1,reviewed_by=$2,review_note=$3,reviewed_at=CURRENT_TIMESTAMP,applied_at=CASE WHEN $1='Approved' THEN CURRENT_TIMESTAMP ELSE applied_at END WHERE id=$4 AND status='Pending' RETURNING *",
           [nextStatus, adminId, note, req.params.id]
         );
         if (!result.rows.length) return res.status(404).json({ error: 'Pending deletion request not found.' });
