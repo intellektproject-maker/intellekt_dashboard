@@ -420,12 +420,16 @@ function registerTestBatchEditRequestRoutes(app, pool) {
 
           const nextStatus = decision === 'approve' ? 'Approved' : 'Declined';
           const updated = await client.query(
-            "UPDATE test_batch_record_edit_requests SET status=$1,reviewed_by=$2,review_note=$3,reviewed_at=CURRENT_TIMESTAMP,applied_at=CASE WHEN $1='Approved' THEN CURRENT_TIMESTAMP ELSE applied_at END WHERE id=$4 AND status='Pending' RETURNING *",
+            "UPDATE test_batch_record_edit_requests SET status=$1,reviewed_by=$2,review_note=$3,reviewed_at=CURRENT_TIMESTAMP,applied_at=CASE WHEN $1='Approved' THEN CURRENT_TIMESTAMP ELSE NULL END WHERE id=$4 RETURNING *",
             [nextStatus, adminId, note, req.params.id]
           );
           if (!updated.rows.length) {
             await client.query('ROLLBACK');
-            return res.status(409).json({ error: 'The deletion request status could not be updated. No changes were saved.' });
+            return res.status(500).json({ error: 'The test was not deleted because the request status could not be updated.' });
+          }
+          if (updated.rows[0].status !== nextStatus) {
+            await client.query('ROLLBACK');
+            return res.status(500).json({ error: 'The database did not save the requested review status.' });
           }
           await client.query('COMMIT');
 
