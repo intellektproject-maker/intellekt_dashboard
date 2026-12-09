@@ -388,31 +388,64 @@ function registerTestBatchEditRequestRoutes(app, pool) {
       if (!pendingResult.rows.length) return res.status(404).json({ error: 'Pending edit request not found.' });
       const pendingRequest = pendingResult.rows[0];
       if (pendingRequest.record_type === 'delete_test') {
-        let testId = Number(String(pendingRequest.roll_no || '').replace(/^TEST:/, ''));
-        if (!Number.isInteger(testId) || testId <= 0) return res.status(400).json({ error: 'The linked Test Batch test is invalid.' });
-        let nextStatus = 'Declined';
-        if (decision === 'approve') {
-          const deleted = await pool.query(
-            "DELETE FROM test_batch_tests WHERE id=$1 RETURNING id,test_code",
-            [testId]
-          );
-          if (!deleted.rows.length) return res.status(404).json({ error: 'Test Batch test was already deleted or could not be found.' });
-          // Keep the reviewed request visible as Approved after deletion.
-          nextStatus = 'Approved';
+        const testId = Number(String(pendingRequest.roll_no || '').replace(/^TEST:/, ''));
+        if (!Number.isInteger(testId) || testId <= 0) {
+          return res.status(400).json({ error: 'The linked Test Batch test is invalid.' });
         }
-        const result = await pool.query(
-          "UPDATE test_batch_record_edit_requests SET status=$1,reviewed_by=$2,review_note=$3,reviewed_at=CURRENT_TIMESTAMP,applied_at=CASE WHEN $1='Approved' THEN CURRENT_TIMESTAMP ELSE applied_at END WHERE id=$4 AND status='Pending' RETURNING *",
-          [nextStatus, adminId, note, req.params.id]
-        );
-        if (!result.rows.length) return res.status(404).json({ error: 'Pending deletion request not found.' });
-        const request = result.rows[0];
-        await pool.query(
-          "INSERT INTO faculty_notifications (faculty_id,module_name,message) VALUES ($1,'record-edit-result',$2)",
-          [request.requested_by, decision === 'approve'
-            ? 'Your Test Batch test deletion request #' + request.id + ' was approved and the test was deleted by ' + adminId + '.'
-            : 'Your Test Batch test deletion request #' + request.id + ' was declined by ' + adminId + '.']
-        );
-        return res.json({ message: decision === 'approve' ? 'Test deletion approved and test deleted.' : 'Test deletion request declined.', request });
+
+        // Delete the test and update its request in one transaction so the
+        // request can never remain Pending after a successful deletion.
+        const client = await pool.connect();
+        try {
+          await client.query('BEGIN');
+          const lockedRequest = await client.query(
+            "SELECT * FROM test_batch_record_edit_requests WHERE id=$1 AND status='Pending' FOR UPDATE",
+            [req.params.id]
+          );
+          if (!lockedRequest.rows.length) {
+            await client.query('ROLLBACK');
+            return res.status(409).json({ error: 'This deletion request has already been reviewed. Refresh the request list.' });
+          }
+
+          if (decision === 'approve') {
+            const deleted = await client.query(
+              "DELETE FROM test_batch_tests WHERE id=$1 RETURNING id,test_code",
+              [testId]
+            );
+            if (!deleted.rows.length) {
+              await client.query('ROLLBACK');
+              return res.status(404).json({ error: 'Test Batch test was already deleted or could not be found.' });
+            }
+          }
+
+          const nextStatus = decision === 'approve' ? 'Approved' : 'Declined';
+          const updated = await client.query(
+            "UPDATE test_batch_record_edit_requests SET status=$1,reviewed_by=$2,review_note=$3,reviewed_at=CURRENT_TIMESTAMP,applied_at=CASE WHEN $1='Approved' THEN CURRENT_TIMESTAMP ELSE applied_at END WHERE id=$4 AND status='Pending' RETURNING *",
+            [nextStatus, adminId, note, req.params.id]
+          );
+          if (!updated.rows.length) {
+            await client.query('ROLLBACK');
+            return res.status(409).json({ error: 'The deletion request status could not be updated. No changes were saved.' });
+          }
+          await client.query('COMMIT');
+
+          const request = updated.rows[0];
+          await pool.query(
+            "INSERT INTO faculty_notifications (faculty_id,module_name,message) VALUES ($1,'record-edit-result',$2)",
+            [request.requested_by, decision === 'approve'
+              ? 'Your Test Batch test deletion request #' + request.id + ' was approved and the test was deleted by ' + adminId + '.'
+              : 'Your Test Batch test deletion request #' + request.id + ' was declined by ' + adminId + '.']
+          );
+          return res.json({
+            message: decision === 'approve' ? 'Test deletion approved and test deleted.' : 'Test deletion request declined.',
+            request
+          });
+        } catch (transactionError) {
+          await client.query('ROLLBACK').catch(() => {});
+          throw transactionError;
+        } finally {
+          client.release();
+        }
       }
       let refreshedSnapshot = pendingRequest.original_value;
       if (decision === 'approve' && pendingRequest.record_type === 'schedule') {
