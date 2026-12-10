@@ -117,6 +117,9 @@ function StudentsSection({ adminId }) {
     academic_year_from: "",
     academic_year_to: "",
     test_series_id: "",
+    physics_test_series_id: "",
+    mathematics_test_series_id: "",
+    same_series_for_both: false,
     subjects: ""
   });
 
@@ -125,7 +128,9 @@ function StudentsSection({ adminId }) {
     setSeries(d.series || []);
     setForm((f) => ({
       ...f,
-      test_series_id: f.test_series_id || (d.series?.[0] ? String(d.series[0].id) : "")
+      test_series_id: f.test_series_id || (d.series?.[0] ? String(d.series[0].id) : ""),
+      physics_test_series_id: f.physics_test_series_id || f.test_series_id || (d.series?.[0] ? String(d.series[0].id) : ""),
+      mathematics_test_series_id: f.mathematics_test_series_id || f.test_series_id || (d.series?.[0] ? String(d.series[0].id) : "")
     }));
   }
 
@@ -229,6 +234,9 @@ function StudentsSection({ adminId }) {
       academic_year_from: "",
       academic_year_to: "",
       test_series_id: series[0] ? String(series[0].id) : "",
+      physics_test_series_id: series[0] ? String(series[0].id) : "",
+      mathematics_test_series_id: series[0] ? String(series[0].id) : "",
+      same_series_for_both: false,
       subjects: ""
     };
   }
@@ -265,6 +273,9 @@ function StudentsSection({ adminId }) {
       academic_year_from: s.academic_year_from ? String(s.academic_year_from) : "",
       academic_year_to: s.academic_year_to ? String(s.academic_year_to) : "",
       test_series_id: String(s.test_series_id || ""),
+      physics_test_series_id: String(s.physics_test_series_id || s.test_series_id || ""),
+      mathematics_test_series_id: String(s.mathematics_test_series_id || s.test_series_id || ""),
+      same_series_for_both: String(s.physics_test_series_id || s.test_series_id || "") === String(s.mathematics_test_series_id || s.test_series_id || ""),
       subjects: s.subjects || ""
     });
     setShowForm(true);
@@ -290,7 +301,7 @@ function StudentsSection({ adminId }) {
       if (!form.name.trim()) throw new Error("Student name is required");
       if (!form.class) throw new Error("Select a class");
       if (!form.subjects) throw new Error("Select at least one subject");
-      if (!form.test_series_id) throw new Error("Select a test series");
+      if (!form.physics_test_series_id || !form.mathematics_test_series_id) throw new Error("Select a test series for both Physics and Mathematics");
       if (form.phone && !/^\d{10}$/.test(form.phone.trim())) {
         throw new Error("Phone number must contain exactly 10 digits");
       }
@@ -304,7 +315,9 @@ function StudentsSection({ adminId }) {
         adminId,
         enquiry_id: admissionEnquiryId || null,
         admission_token: admissionToken || null,
-        test_series_id: Number(form.test_series_id)
+        test_series_id: Number(form.physics_test_series_id),
+        physics_test_series_id: Number(form.physics_test_series_id),
+        mathematics_test_series_id: Number(form.mathematics_test_series_id)
       };
 
       if (!payload.password) delete payload.password;
@@ -738,21 +751,50 @@ function StudentsSection({ adminId }) {
               </div>
 
               <div className="md:col-span-2">
-                <label className="block text-sm font-medium text-gray-700 mb-1">Test Series *</label>
-                <select
-                  value={form.test_series_id}
-                  onChange={(e) => setForm({ ...form, test_series_id: e.target.value })}
-                  required
-                  className="w-full border rounded-lg px-4 py-3 outline-none focus:ring-2 focus:ring-blue-400 bg-white"
-                >
-                  <option value="">Select Test Series</option>
-                  {series.map((s) => (
-                    <option key={s.id} value={s.id}>{s.name}</option>
-                  ))}
-                </select>
-                <p className="text-xs text-gray-500 mt-1">
-                  Choose the Test Series 10, 15 or 30 group for this student.
-                </p>
+                <label className="flex items-center gap-2 text-sm font-medium text-gray-700 mb-3">
+                  <input
+                    type="checkbox"
+                    checked={form.same_series_for_both}
+                    onChange={(e) => setForm({
+                      ...form,
+                      same_series_for_both: e.target.checked,
+                      mathematics_test_series_id: e.target.checked ? form.physics_test_series_id : form.mathematics_test_series_id
+                    })}
+                    className="h-4 w-4"
+                  />
+                  Same for both
+                </label>
+                <div className="grid grid-cols-1 md:grid-cols-2 gap-4">
+                  <div>
+                    <label className="block text-sm font-medium text-gray-700 mb-1">Physics Test Series *</label>
+                    <select
+                      value={form.physics_test_series_id}
+                      onChange={(e) => setForm({
+                        ...form,
+                        physics_test_series_id: e.target.value,
+                        test_series_id: e.target.value,
+                        mathematics_test_series_id: form.same_series_for_both ? e.target.value : form.mathematics_test_series_id
+                      })}
+                      required
+                      className="w-full border rounded-lg px-4 py-3 outline-none focus:ring-2 focus:ring-blue-400 bg-white"
+                    >
+                      <option value="">Select Physics Test Series</option>
+                      {series.map((s) => <option key={s.id} value={s.id}>{s.name}</option>)}
+                    </select>
+                  </div>
+                  <div>
+                    <label className="block text-sm font-medium text-gray-700 mb-1">Mathematics Test Series *</label>
+                    <select
+                      value={form.mathematics_test_series_id}
+                      onChange={(e) => setForm({ ...form, mathematics_test_series_id: e.target.value, same_series_for_both: false })}
+                      required
+                      className="w-full border rounded-lg px-4 py-3 outline-none focus:ring-2 focus:ring-blue-400 bg-white"
+                    >
+                      <option value="">Select Mathematics Test Series</option>
+                      {series.map((s) => <option key={s.id} value={s.id}>{s.name}</option>)}
+                    </select>
+                  </div>
+                </div>
               </div>
 
               <div className="md:col-span-2 flex flex-wrap gap-3 pt-2">
