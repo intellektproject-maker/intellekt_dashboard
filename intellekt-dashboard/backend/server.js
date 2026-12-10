@@ -6943,7 +6943,7 @@ app.post('/test-batch/tests/:testCode/register', async (req,res) => {
     if (!rollNo) return res.status(400).json({error:'Roll number is required'});
 
     const student = await pool.query(
-      'SELECT roll_no,test_series_id,board,class,subjects FROM test_batch_students WHERE UPPER(TRIM(roll_no))=UPPER(TRIM($1)) LIMIT 1',
+      'SELECT roll_no,test_series_id,COALESCE(physics_test_series_id,test_series_id) AS physics_test_series_id,COALESCE(mathematics_test_series_id,test_series_id) AS mathematics_test_series_id,board,class,subjects FROM test_batch_students WHERE UPPER(TRIM(roll_no))=UPPER(TRIM($1)) LIMIT 1',
       [rollNo]
     );
     if (!student.rows.length) return res.status(404).json({error:'Test Batch student not found'});
