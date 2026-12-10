@@ -6429,6 +6429,21 @@ async function validateTestBatchSeries(seriesId) {
   return result.rows[0] || null;
 }
 
+let testBatchSubjectSeriesSchemaReady;
+async function ensureTestBatchSubjectSeriesSchema() {
+  if (!testBatchSubjectSeriesSchemaReady) {
+    testBatchSubjectSeriesSchemaReady = pool.query(
+      'ALTER TABLE public.test_batch_students ' +
+      'ADD COLUMN IF NOT EXISTS physics_test_series_id INTEGER REFERENCES public.test_series(id), ' +
+      'ADD COLUMN IF NOT EXISTS mathematics_test_series_id INTEGER REFERENCES public.test_series(id)'
+    ).catch((error) => {
+      testBatchSubjectSeriesSchemaReady = null;
+      throw error;
+    });
+  }
+  await testBatchSubjectSeriesSchemaReady;
+}
+
 function validateTestBatchSubjects(subjects) {
   const value = String(subjects || '').trim();
   return ['Mathematics', 'Physics', 'Both'].includes(value) ? value : null;
@@ -6818,9 +6833,10 @@ app.put('/test-batch/tests/:id', requireTestBatchAttendanceMarksAccess, async (r
 
 app.get('/test-batch/student-tests/:rollNo', async (req,res) => {
   try {
+    await ensureTestBatchSubjectSeriesSchema();
     const rollNo = String(req.params.rollNo || '').trim().toUpperCase();
     const student = await pool.query(
-      'SELECT roll_no,test_series_id,board,class,subjects FROM test_batch_students WHERE UPPER(TRIM(roll_no))=UPPER(TRIM($1)) LIMIT 1',
+      'SELECT roll_no,test_series_id,COALESCE(physics_test_series_id,test_series_id) AS physics_test_series_id,COALESCE(mathematics_test_series_id,test_series_id) AS mathematics_test_series_id,board,class,subjects FROM test_batch_students WHERE UPPER(TRIM(roll_no))=UPPER(TRIM($1)) LIMIT 1',
       [rollNo]
     );
     if (!student.rows.length) return res.status(404).json({error:'Test Batch student not found'});
@@ -6874,13 +6890,16 @@ app.get('/test-batch/student-tests/:rollNo', async (req,res) => {
        JOIN test_series s ON s.id=t.test_series_id
        LEFT JOIN test_batch_registrations r
          ON r.test_code=t.test_code AND UPPER(TRIM(r.roll_no))=UPPER(TRIM($1))
-       WHERE t.test_series_id=$2
+       WHERE t.test_series_id = ANY($2::int[])
          AND t.status IN ('Scheduled','Active','Completed','Returned')
        ORDER BY
          CASE WHEN t.status IN ('Scheduled','Active') THEN 0 ELSE 1 END,
          t.application_open_date ASC,
          t.test_code ASC`,
-      [rollNo, studentRow.test_series_id]
+      [
+        rollNo,
+        [Number(studentRow.physics_test_series_id || studentRow.test_series_id), Number(studentRow.mathematics_test_series_id || studentRow.test_series_id)]
+      ]
     );
 
     const studentBoard = normalizeTestBatchBoard(studentRow.board);
@@ -6897,8 +6916,12 @@ app.get('/test-batch/student-tests/:rollNo', async (req,res) => {
 
       if (!matchesBoardAndClass) return false;
 
-      // Subject eligibility is an additional layer on top of the existing
-      // Test Series + board + class + status rules.
+      const assignedSeriesId = parsed.subject === 'Physics'
+        ? Number(studentRow.physics_test_series_id || studentRow.test_series_id)
+        : Number(studentRow.mathematics_test_series_id || studentRow.test_series_id);
+      if (Number(test.test_series_id) !== assignedSeriesId) return false;
+
+      // Subject eligibility remains unchanged; the selected series is applied per subject.
       return isTestBatchSubjectEligible(studentRow.subjects, parsed.subject);
     });
 
@@ -6910,6 +6933,7 @@ app.get('/test-batch/student-tests/:rollNo', async (req,res) => {
 });
 
 app.post('/test-batch/tests/:testCode/register', async (req,res) => {
+  await ensureTestBatchSubjectSeriesSchema();
   let client;
   let transactionStarted = false;
   try {
@@ -6935,13 +6959,16 @@ app.post('/test-batch/tests/:testCode/register', async (req,res) => {
     if (!testResult.rows.length) return res.status(404).json({error:'Test Batch test not found'});
 
     const test = testResult.rows[0];
-    if (Number(test.test_series_id) !== Number(student.rows[0].test_series_id)) {
-      return res.status(403).json({error:'This test is not assigned to the student\'s Test Batch'});
-    }
-
     const parsedTest = parseTestBatchCode(testCode);
     if (!parsedTest) {
       return res.status(400).json({error:'Invalid Test Batch test code format'});
+    }
+
+    const assignedSeriesId = parsedTest.subject === 'Physics'
+      ? Number(student.rows[0].physics_test_series_id || student.rows[0].test_series_id)
+      : Number(student.rows[0].mathematics_test_series_id || student.rows[0].test_series_id);
+    if (Number(test.test_series_id) !== assignedSeriesId) {
+      return res.status(403).json({error:'This test is not assigned to the student\'s subject-specific Test Batch series'});
     }
 
     const studentBoard = normalizeTestBatchBoard(student.rows[0].board);
@@ -8108,6 +8135,7 @@ app.get('/test-batch/students/next-roll', requireTestBatchAttendanceMarksAccess,
 
 app.get('/test-batch/students', requireTestBatchAttendanceMarksAccess, async (req, res) => {
   try {
+    await ensureTestBatchSubjectSeriesSchema();
     // Test Batch students are maintained separately in public.test_batch_students.
     // Do not pull Regular IA students from public.students or depend on Test Series.
     const { search, class: className } = req.query;
@@ -8126,6 +8154,8 @@ app.get('/test-batch/students', requireTestBatchAttendanceMarksAccess, async (re
 
     const result = await pool.query(
       'SELECT s.roll_no, s.name, s.class, s.board, s.subjects, s.test_series_id, ' +
+      'COALESCE(s.physics_test_series_id,s.test_series_id) AS physics_test_series_id, ' +
+      'COALESCE(s.mathematics_test_series_id,s.test_series_id) AS mathematics_test_series_id, ' +
       'ts.name AS test_series_name ' +
       'FROM public.test_batch_students s ' +
       'LEFT JOIN public.test_series ts ON ts.id = s.test_series_id ' +
@@ -8154,10 +8184,11 @@ app.post('/test-batch/students', requireTestBatchAttendanceMarksAccess, async (r
   const client = await pool.connect();
 
   try {
+    await ensureTestBatchSubjectSeriesSchema();
     const {
       enquiry_id, admission_token, roll_no,
       name, class: className, board, mode_of_education,
-      phone, email, school_name, password, test_series_id, subjects,
+      phone, email, school_name, password, test_series_id, physics_test_series_id, mathematics_test_series_id, subjects,
       date_of_birth, academic_year_from, academic_year_to,
       parent_name, secondary_contact, reference
     } = req.body || {};
@@ -8165,8 +8196,10 @@ app.post('/test-batch/students', requireTestBatchAttendanceMarksAccess, async (r
     const cleanRollNo = String(roll_no || '').trim().toUpperCase();
     if (!cleanRollNo) return res.status(400).json({ error:'Roll number is required; enter it manually.' });
     if (!/^(?:IAT|(?:\d{2,4})?IA)\d{3,}$/.test(cleanRollNo)) return res.status(400).json({ error:'Use a valid Test Batch student ID such as IA001, 27IA001 or IAT014.' });
-    if (!name || !className || !test_series_id || !subjects) {
-      return res.status(400).json({ error:'Roll number, student name, class, subjects and test series are required' });
+    const physicsSeriesId = Number(physics_test_series_id || test_series_id);
+    const mathematicsSeriesId = Number(mathematics_test_series_id || test_series_id);
+    if (!name || !className || !physicsSeriesId || !mathematicsSeriesId || !subjects) {
+      return res.status(400).json({ error:'Roll number, student name, class, subjects and both subject test series are required' });
     }
     if (academic_year_from && !/^\d{4}$/.test(String(academic_year_from))) return res.status(400).json({ error:'Academic Year From must be a four-digit year.' });
     if (academic_year_to && !/^\d{4}$/.test(String(academic_year_to))) return res.status(400).json({ error:'Academic Year To must be a four-digit year.' });
@@ -8175,7 +8208,7 @@ app.post('/test-batch/students', requireTestBatchAttendanceMarksAccess, async (r
     const validSubjects = validateTestBatchSubjects(subjects);
     if (!validSubjects) return res.status(400).json({ error:'Select Mathematics, Physics or Both' });
 
-    if (!await validateTestBatchSeries(test_series_id)) {
+    if (!await validateTestBatchSeries(physicsSeriesId) || !await validateTestBatchSeries(mathematicsSeriesId)) {
       return res.status(400).json({ error:'Invalid Test Series' });
     }
 
@@ -8213,8 +8246,8 @@ app.post('/test-batch/students', requireTestBatchAttendanceMarksAccess, async (r
 
     const inserted = await client.query(
       'INSERT INTO test_batch_students ' +
-      '(roll_no,name,class,board,mode_of_education,phone,email,school_name,subjects,password,must_reset_password,test_series_id,created_by,date_of_birth,academic_year_from,academic_year_to,parent_name,secondary_contact,reference) ' +
-      'VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,TRUE,$11,$12,$13,$14,$15,$16,$17,$18) ON CONFLICT DO NOTHING RETURNING roll_no',
+      '(roll_no,name,class,board,mode_of_education,phone,email,school_name,subjects,password,must_reset_password,test_series_id,physics_test_series_id,mathematics_test_series_id,created_by,date_of_birth,academic_year_from,academic_year_to,parent_name,secondary_contact,reference) ' +
+      'VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,TRUE,$11,$12,$13,$14,$15,$16,$17,$18,$19,$20) ON CONFLICT DO NOTHING RETURNING roll_no',
       [
         rollNo,
         String(name).trim(),
@@ -8226,7 +8259,9 @@ app.post('/test-batch/students', requireTestBatchAttendanceMarksAccess, async (r
         school_name ? String(school_name).trim() : null,
         validSubjects,
         finalPassword,
-        Number(test_series_id),
+        physicsSeriesId,
+        physicsSeriesId,
+        mathematicsSeriesId,
         req.testBatchAdminId,
         date_of_birth || null,
         academic_year_from || null,
@@ -8283,21 +8318,24 @@ app.put('/test-batch/students/:roll_no', requireTestBatchAttendanceMarksAccess, 
   const client = await pool.connect();
 
   try {
+    await ensureTestBatchSubjectSeriesSchema();
     const oldRoll = String(req.params.roll_no).toUpperCase().trim();
     const {
       name, class: className, board, mode_of_education,
-      phone, email, school_name, password, test_series_id, subjects,
+      phone, email, school_name, password, test_series_id, physics_test_series_id, mathematics_test_series_id, subjects,
       date_of_birth, academic_year_from, academic_year_to,
       parent_name, secondary_contact, reference
     } = req.body || {};
 
-    if (!name || !className || !test_series_id || !subjects) return res.status(400).json({ error:'Student name, class, subjects and test series are required' });
+    const physicsSeriesId = Number(physics_test_series_id || test_series_id);
+    const mathematicsSeriesId = Number(mathematics_test_series_id || test_series_id);
+    if (!name || !className || !physicsSeriesId || !mathematicsSeriesId || !subjects) return res.status(400).json({ error:'Student name, class, subjects and both subject test series are required' });
     if (academic_year_from && !/^\d{4}$/.test(String(academic_year_from))) return res.status(400).json({ error:'Academic Year From must be a four-digit year.' });
     if (academic_year_to && !/^\d{4}$/.test(String(academic_year_to))) return res.status(400).json({ error:'Academic Year To must be a four-digit year.' });
     if (academic_year_from && academic_year_to && Number(academic_year_to) <= Number(academic_year_from)) return res.status(400).json({ error:'Academic Year To must be later than Academic Year From.' });
     const validSubjects = validateTestBatchSubjects(subjects);
     if (!validSubjects) return res.status(400).json({ error:'Select Mathematics, Physics or Both' });
-    if (!await validateTestBatchSeries(test_series_id)) return res.status(400).json({ error:'Invalid Test Series' });
+    if (!await validateTestBatchSeries(physicsSeriesId) || !await validateTestBatchSeries(mathematicsSeriesId)) return res.status(400).json({ error:'Invalid Test Series' });
 
     await client.query('BEGIN');
 
@@ -8320,7 +8358,9 @@ app.put('/test-batch/students/:roll_no', requireTestBatchAttendanceMarksAccess, 
       email ? String(email).trim() : null,
       school_name ? String(school_name).trim() : null,
       validSubjects,
-      Number(test_series_id),
+      physicsSeriesId,
+      physicsSeriesId,
+      mathematicsSeriesId,
       date_of_birth || null,
       academic_year_from || null,
       academic_year_to || null,
@@ -8331,16 +8371,16 @@ app.put('/test-batch/students/:roll_no', requireTestBatchAttendanceMarksAccess, 
 
     let query =
       'UPDATE test_batch_students SET name=$1,class=$2,board=$3,mode_of_education=$4,' +
-      'phone=$5,email=$6,school_name=$7,subjects=$8,test_series_id=$9,date_of_birth=$10,' +
-      'academic_year_from=$11,academic_year_to=$12,parent_name=$13,secondary_contact=$14,reference=$15,' +
+      'phone=$5,email=$6,school_name=$7,subjects=$8,test_series_id=$9,physics_test_series_id=$10,mathematics_test_series_id=$11,date_of_birth=$12,' +
+      'academic_year_from=$13,academic_year_to=$14,parent_name=$15,secondary_contact=$16,reference=$17,' +
       'updated_at=CURRENT_TIMESTAMP';
 
     if (password && String(password).trim()) {
       values.push(String(password).trim(), oldRoll);
-      query += ',password=$16,must_reset_password=TRUE WHERE UPPER(TRIM(roll_no))=$17 RETURNING roll_no';
+      query += ',password=$18,must_reset_password=TRUE WHERE UPPER(TRIM(roll_no))=$19 RETURNING roll_no';
     } else {
       values.push(oldRoll);
-      query += ' WHERE UPPER(TRIM(roll_no))=$16 RETURNING roll_no';
+      query += ' WHERE UPPER(TRIM(roll_no))=$18 RETURNING roll_no';
     }
 
     const result = await client.query(query, values);
