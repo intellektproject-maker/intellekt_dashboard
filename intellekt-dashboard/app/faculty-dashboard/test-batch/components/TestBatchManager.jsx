@@ -197,7 +197,10 @@ function StudentsSection({ adminId }) {
           date_of_birth: enquiry.date_of_birth ? String(enquiry.date_of_birth).slice(0, 10) : "",
           academic_year_from: enquiry.academic_year_from ? String(enquiry.academic_year_from) : "",
           academic_year_to: enquiry.academic_year_to ? String(enquiry.academic_year_to) : "",
-          test_series_id: "",
+          test_series_id: series[0] ? String(series[0].id) : "",
+          physics_test_series_id: series[0] ? String(series[0].id) : "",
+          mathematics_test_series_id: series[0] ? String(series[0].id) : "",
+          same_series_for_both: true,
           subjects
         });
         setShowForm(true);
