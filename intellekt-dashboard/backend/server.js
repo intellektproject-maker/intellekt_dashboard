@@ -3442,7 +3442,21 @@ app.get('/students/next-roll-number', async (req, res) => {
     const result = await pool.query(
       "SELECT COALESCE(MAX(CAST(SUBSTRING(UPPER(TRIM(roll_no)) FROM $1) AS INTEGER)), 0) AS max_number " +
       "FROM students WHERE UPPER(TRIM(roll_no)) ~ $2",
-      [prefix.length + 1, '^' + prefix + '[0-9]+
+      [prefix.length + 1, '^' + prefix + '[0-9]+$']
+    );
+    const nextNumber = Number(result.rows[0]?.max_number || 0) + 1;
+    return res.json({ roll_no: `${prefix}${String(nextNumber).padStart(3, '0')}` });
+  } catch (err) {
+    console.error('GET /students/next-roll-number error:', err);
+    return res.status(500).json({ error: 'Failed to generate next roll number' });
+  }
+});
+
+app.get('/students', async (req, res) => {
+  const { class: className, board, subject_id } = req.query;
+
+  try {
+    let query = `
       SELECT DISTINCT
         s.roll_no,
         s.name,
