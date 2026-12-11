@@ -8149,7 +8149,15 @@ app.get('/test-batch/students/next-roll', requireTestBatchAttendanceMarksAccess,
     const result = await pool.query(
       "SELECT COALESCE(MAX(CAST(SUBSTRING(UPPER(TRIM(roll_no)) FROM $1) AS INTEGER)), 0) AS max_number " +
       "FROM test_batch_students WHERE UPPER(TRIM(roll_no)) ~ $2",
-      [prefix.length + 1, '^' + prefix + '[0-9]+
+      [prefix.length + 1, '^' + prefix + '[0-9]+$']
+    );
+    const nextNumber = Number(result.rows[0]?.max_number || 0) + 1;
+    return res.json({ roll_no: `${prefix}${String(nextNumber).padStart(3, '0')}` });
+  } catch (err) {
+    console.error('GET /test-batch/students/next-roll error:', err);
+    return res.status(500).json({ error: 'Failed to generate next Test Batch roll number' });
+  }
+});
 
 app.get('/test-batch/students', requireTestBatchAttendanceMarksAccess, async (req, res) => {
   try {
@@ -26902,7 +26910,15 @@ app.get('/test-batch/students/next-roll', requireTestBatchAttendanceMarksAccess,
     const result = await pool.query(
       "SELECT COALESCE(MAX(CAST(SUBSTRING(UPPER(TRIM(roll_no)) FROM $1) AS INTEGER)), 0) AS max_number " +
       "FROM test_batch_students WHERE UPPER(TRIM(roll_no)) ~ $2",
-      [prefix.length + 1, '^' + prefix + '[0-9]+
+      [prefix.length + 1, '^' + prefix + '[0-9]+$']
+    );
+    const nextNumber = Number(result.rows[0]?.max_number || 0) + 1;
+    return res.json({ roll_no: `${prefix}${String(nextNumber).padStart(3, '0')}` });
+  } catch (err) {
+    console.error('GET /test-batch/students/next-roll error:', err);
+    return res.status(500).json({ error: 'Failed to generate next Test Batch roll number' });
+  }
+});
 
 app.get('/test-batch/students', requireTestBatchAttendanceMarksAccess, async (req, res) => {
   try {
