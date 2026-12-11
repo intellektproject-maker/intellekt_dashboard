@@ -8203,7 +8203,7 @@ app.post('/test-batch/students', requireTestBatchAttendanceMarksAccess, async (r
 
     const cleanRollNo = String(roll_no || '').trim().toUpperCase();
     if (!cleanRollNo) return res.status(400).json({ error:'Roll number is required; enter it manually.' });
-    if (!/^(?:IAT|(?:\d{2,4})?IA)\d{3,}$/.test(cleanRollNo)) return res.status(400).json({ error:'Use a valid Test Batch student ID such as IA001, 27IA001 or IAT014.' });
+    if (!/^(?:\\d{2}IAT|IAT|(?:\\d{2,4})?IA)\\d{3,}$/.test(cleanRollNo)) return res.status(400).json({ error:'Use a valid Test Batch student ID such as IA001, 27IA001 or IAT014.' });
     const physicsSeriesId = Number(physics_test_series_id || test_series_id);
     const mathematicsSeriesId = Number(mathematics_test_series_id || test_series_id);
     if (!name || !className || !physicsSeriesId || !mathematicsSeriesId || !subjects) {
