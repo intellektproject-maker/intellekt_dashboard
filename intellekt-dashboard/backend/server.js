@@ -9241,19 +9241,9 @@ async function startServer() {
   await pool.query(`
     ALTER TABLE public.students
       ALTER COLUMN mathematics_test_day TYPE VARCHAR(10)
-        USING CASE
-          WHEN mathematics_test_day IS NULL THEN NULL
-          WHEN mathematics_test_day::text LIKE '____-__-__'
-            THEN TRIM(TO_CHAR(mathematics_test_day::text::date, 'Day'))
-          ELSE mathematics_test_day::text
-        END,
+        USING mathematics_test_day::text,
       ALTER COLUMN physics_test_day TYPE VARCHAR(10)
-        USING CASE
-          WHEN physics_test_day IS NULL THEN NULL
-          WHEN physics_test_day::text LIKE '____-__-__'
-            THEN TRIM(TO_CHAR(physics_test_day::text::date, 'Day'))
-          ELSE physics_test_day::text
-        END
+        USING physics_test_day::text
   `);
   await pool.query(`
     ALTER TABLE public.test_batch_students
