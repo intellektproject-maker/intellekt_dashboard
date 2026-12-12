@@ -308,10 +308,14 @@ function StudentsSection({ adminId }) {
       if (!form.name.trim()) throw new Error("Student name is required");
       if (!form.class) throw new Error("Select a class");
       if (!form.subjects) throw new Error("Select at least one subject");
-      if (form.subjects === "Physics" && !form.physics_test_series_id) throw new Error("Select Physics Test Series");
-      if (form.subjects === "Mathematics" && !form.mathematics_test_series_id) throw new Error("Select Mathematics Test Series");
-      if (form.subjects === "Both" && (!form.physics_test_series_id || !form.mathematics_test_series_id)) {
-        throw new Error("Select a Test Series for both Mathematics and Physics");
+      if (admissionEnquiryId) {
+        if (form.subjects === "Physics" && !form.physics_test_series_id) throw new Error("Select Physics Test Series");
+        if (form.subjects === "Mathematics" && !form.mathematics_test_series_id) throw new Error("Select Mathematics Test Series");
+        if (form.subjects === "Both" && (!form.physics_test_series_id || !form.mathematics_test_series_id)) {
+          throw new Error("Select a Test Series for both Mathematics and Physics");
+        }
+      } else if (!form.physics_test_series_id || !form.mathematics_test_series_id) {
+        throw new Error("Select a test series for both Physics and Mathematics");
       }
       if (form.phone && !/^\d{10}$/.test(form.phone.trim())) {
         throw new Error("Phone number must contain exactly 10 digits");
@@ -326,7 +330,7 @@ function StudentsSection({ adminId }) {
         adminId,
         enquiry_id: admissionEnquiryId || null,
         admission_token: admissionToken || null,
-        test_series_id: Number(form.subjects === "Mathematics" ? form.mathematics_test_series_id : form.physics_test_series_id),
+        test_series_id: Number(admissionEnquiryId && form.subjects === "Mathematics" ? form.mathematics_test_series_id : form.physics_test_series_id),
         physics_test_series_id: Number(form.physics_test_series_id || form.mathematics_test_series_id),
         mathematics_test_series_id: Number(form.mathematics_test_series_id || form.physics_test_series_id)
       };
@@ -753,6 +757,10 @@ function StudentsSection({ adminId }) {
                         checked={form.subjects === value}
                         onChange={(e) => {
                           const nextSubjects = e.target.value;
+                          if (!admissionEnquiryId) {
+                            setForm({ ...form, subjects: nextSubjects });
+                            return;
+                          }
                           setForm({
                             ...form,
                             subjects: nextSubjects,
@@ -771,7 +779,7 @@ function StudentsSection({ adminId }) {
               </div>
 
               <div className="md:col-span-2">
-                {form.subjects === "Both" && (
+                {(!admissionEnquiryId || form.subjects === "Both") && (
                   <label className="flex items-center gap-2 text-sm font-medium text-gray-700 mb-3">
                     <input
                       type="checkbox"
