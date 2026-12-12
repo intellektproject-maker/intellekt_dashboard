@@ -41,6 +41,8 @@ const [boardFilter, setBoardFilter] = useState("");
     date_of_birth: "",
     batch: "",
     test_writing_day: "",
+    mathematics_test_day: "",
+    physics_test_day: "",
     academic_year_from: "",
     academic_year_to: "",
     parent_name: "",
@@ -118,6 +120,8 @@ const [boardFilter, setBoardFilter] = useState("");
           date_of_birth: enquiry.date_of_birth ? String(enquiry.date_of_birth).slice(0, 10) : "",
           batch: "Regular Batch",
           test_writing_day: enquiry.test_writing_day || "",
+          mathematics_test_day: "",
+          physics_test_day: "",
           academic_year_from: enquiry.academic_year_from ? String(enquiry.academic_year_from) : "",
           academic_year_to: enquiry.academic_year_to ? String(enquiry.academic_year_to) : "",
           parent_name: enquiry.parent_name || "",
@@ -363,6 +367,7 @@ const [boardFilter, setBoardFilter] = useState("");
       setForm((prev) => ({
         ...prev,
         subject_ids: [Number(mathsId)],
+        physics_test_day: "",
       }));
       return;
     }
@@ -376,6 +381,7 @@ const [boardFilter, setBoardFilter] = useState("");
       setForm((prev) => ({
         ...prev,
         subject_ids: [Number(physicsId)],
+        mathematics_test_day: "",
       }));
       return;
     }
@@ -491,6 +497,18 @@ return searchMatch && classMatch && boardMatch;
       return;
     }
 
+    if (admissionEnquiryId && form.batch === "Regular Batch") {
+      const selected = getSelectedSubjectOption();
+      if (["MATHEMATICS", "BOTH"].includes(selected) && !form.mathematics_test_day) {
+        alert("Please select Mathematics Test Day");
+        return;
+      }
+      if (["PHYSICS", "BOTH"].includes(selected) && !form.physics_test_day) {
+        alert("Please select Physics Test Day");
+        return;
+      }
+    }
+
     try {
       setSaving(true);
 
@@ -501,7 +519,9 @@ return searchMatch && classMatch && boardMatch;
         board: form.board.trim(),
         date_of_birth: form.date_of_birth || null,
         batch: form.batch,
-        test_writing_day: form.batch === "Regular Batch" ? form.test_writing_day : null,
+        test_writing_day: form.batch === "Regular Batch" && !admissionEnquiryId ? form.test_writing_day : null,
+        mathematics_test_day: form.batch === "Regular Batch" && admissionEnquiryId && ["MATHEMATICS", "BOTH"].includes(getSelectedSubjectOption()) ? form.mathematics_test_day || null : null,
+        physics_test_day: form.batch === "Regular Batch" && admissionEnquiryId && ["PHYSICS", "BOTH"].includes(getSelectedSubjectOption()) ? form.physics_test_day || null : null,
         academic_year_from: form.academic_year_from || null,
         academic_year_to: form.academic_year_to || null,
         parent_name: form.parent_name.trim(),
@@ -588,6 +608,8 @@ return searchMatch && classMatch && boardMatch;
         date_of_birth: data.date_of_birth ? String(data.date_of_birth).slice(0, 10) : "",
         batch: data.batch || "Regular Batch",
         test_writing_day: data.test_writing_day || "",
+        mathematics_test_day: data.mathematics_test_day ? String(data.mathematics_test_day).slice(0, 10) : "",
+        physics_test_day: data.physics_test_day ? String(data.physics_test_day).slice(0, 10) : "",
         academic_year_from: data.academic_year_from ? String(data.academic_year_from) : "",
         academic_year_to: data.academic_year_to ? String(data.academic_year_to) : "",
         parent_name: data.parent_name || "",
@@ -1268,7 +1290,7 @@ setBoardFilter("");
                   ))}
                 </div>
               </div>
-              {form.batch === "Regular Batch" && (
+              {form.batch === "Regular Batch" && !admissionEnquiryId && (
                 <div>
                   <label className="block text-sm font-medium text-gray-700 mb-1">Test Writing Day</label>
                   <select name="test_writing_day" value={form.test_writing_day} onChange={handleInputChange} required className="w-full border rounded-lg px-4 py-3 bg-white">
@@ -1407,6 +1429,23 @@ setBoardFilter("");
                   </label>
                 </div>
               </div>
+
+              {form.batch === "Regular Batch" && admissionEnquiryId && (
+                <div className="md:col-span-2 grid grid-cols-1 md:grid-cols-2 gap-4">
+                  {["MATHEMATICS", "BOTH"].includes(selectedSubjectOption) && (
+                    <div>
+                      <label className="block text-sm font-medium text-gray-700 mb-1">Mathematics Test Day</label>
+                      <input type="date" name="mathematics_test_day" value={form.mathematics_test_day} onChange={handleInputChange} required className="w-full border rounded-lg px-4 py-3 bg-white" />
+                    </div>
+                  )}
+                  {["PHYSICS", "BOTH"].includes(selectedSubjectOption) && (
+                    <div>
+                      <label className="block text-sm font-medium text-gray-700 mb-1">Physics Test Day</label>
+                      <input type="date" name="physics_test_day" value={form.physics_test_day} onChange={handleInputChange} required className="w-full border rounded-lg px-4 py-3 bg-white" />
+                    </div>
+                  )}
+                </div>
+              )}
 
               <div>
                 <label className="block text-sm font-medium text-gray-700 mb-1">
