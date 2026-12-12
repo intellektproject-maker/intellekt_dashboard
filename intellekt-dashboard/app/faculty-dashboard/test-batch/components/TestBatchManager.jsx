@@ -180,7 +180,11 @@ function StudentsSection({ adminId }) {
         const board = dash >= 0 ? combined.slice(0, dash).trim() : "";
         const classValue = dash >= 0 ? combined.slice(dash + 1).trim() : "";
         const wanted = String(enquiry.subjects || "").toLowerCase();
-        const subjects = wanted.includes("both") ? "Both" : wanted.includes("phys") ? "Physics" : wanted.includes("math") ? "Mathematics" : "";
+        const hasMath = wanted.includes("math");
+        const hasPhysics = wanted.includes("phys");
+        const subjects = wanted.includes("both") || (hasMath && hasPhysics)
+          ? "Both"
+          : hasPhysics ? "Physics" : hasMath ? "Mathematics" : "";
         if (cancelled) return;
         setForm({
           roll_no: "",
@@ -200,7 +204,7 @@ function StudentsSection({ adminId }) {
           test_series_id: series[0] ? String(series[0].id) : "",
           physics_test_series_id: series[0] ? String(series[0].id) : "",
           mathematics_test_series_id: series[0] ? String(series[0].id) : "",
-          same_series_for_both: true,
+          same_series_for_both: subjects === "Both",
           subjects
         });
         setShowForm(true);
@@ -304,7 +308,11 @@ function StudentsSection({ adminId }) {
       if (!form.name.trim()) throw new Error("Student name is required");
       if (!form.class) throw new Error("Select a class");
       if (!form.subjects) throw new Error("Select at least one subject");
-      if (!form.physics_test_series_id || !form.mathematics_test_series_id) throw new Error("Select a test series for both Physics and Mathematics");
+      if (form.subjects === "Physics" && !form.physics_test_series_id) throw new Error("Select Physics Test Series");
+      if (form.subjects === "Mathematics" && !form.mathematics_test_series_id) throw new Error("Select Mathematics Test Series");
+      if (form.subjects === "Both" && (!form.physics_test_series_id || !form.mathematics_test_series_id)) {
+        throw new Error("Select a Test Series for both Mathematics and Physics");
+      }
       if (form.phone && !/^\d{10}$/.test(form.phone.trim())) {
         throw new Error("Phone number must contain exactly 10 digits");
       }
@@ -318,9 +326,9 @@ function StudentsSection({ adminId }) {
         adminId,
         enquiry_id: admissionEnquiryId || null,
         admission_token: admissionToken || null,
-        test_series_id: Number(form.physics_test_series_id),
-        physics_test_series_id: Number(form.physics_test_series_id),
-        mathematics_test_series_id: Number(form.mathematics_test_series_id)
+        test_series_id: Number(form.subjects === "Mathematics" ? form.mathematics_test_series_id : form.physics_test_series_id),
+        physics_test_series_id: Number(form.physics_test_series_id || form.mathematics_test_series_id),
+        mathematics_test_series_id: Number(form.mathematics_test_series_id || form.physics_test_series_id)
       };
 
       if (!payload.password) delete payload.password;
@@ -743,7 +751,16 @@ function StudentsSection({ adminId }) {
                         name="test-batch-subjects"
                         value={value}
                         checked={form.subjects === value}
-                        onChange={(e) => setForm({ ...form, subjects: e.target.value })}
+                        onChange={(e) => {
+                          const nextSubjects = e.target.value;
+                          setForm({
+                            ...form,
+                            subjects: nextSubjects,
+                            physics_test_series_id: nextSubjects === "Mathematics" ? form.mathematics_test_series_id : form.physics_test_series_id,
+                            mathematics_test_series_id: nextSubjects === "Physics" ? form.physics_test_series_id : form.mathematics_test_series_id,
+                            same_series_for_both: nextSubjects === "Both" ? form.same_series_for_both : false
+                          });
+                        }}
                         required
                         className="h-4 w-4"
                       />
@@ -754,49 +771,64 @@ function StudentsSection({ adminId }) {
               </div>
 
               <div className="md:col-span-2">
-                <label className="flex items-center gap-2 text-sm font-medium text-gray-700 mb-3">
-                  <input
-                    type="checkbox"
-                    checked={form.same_series_for_both}
-                    onChange={(e) => setForm({
-                      ...form,
-                      same_series_for_both: e.target.checked,
-                      mathematics_test_series_id: e.target.checked ? form.physics_test_series_id : form.mathematics_test_series_id
-                    })}
-                    className="h-4 w-4"
-                  />
-                  Same for both
-                </label>
-                <div className="grid grid-cols-1 md:grid-cols-2 gap-4">
-                  <div>
-                    <label className="block text-sm font-medium text-gray-700 mb-1">Physics Test Series *</label>
-                    <select
-                      value={form.physics_test_series_id}
+                {form.subjects === "Both" && (
+                  <label className="flex items-center gap-2 text-sm font-medium text-gray-700 mb-3">
+                    <input
+                      type="checkbox"
+                      checked={form.same_series_for_both}
                       onChange={(e) => setForm({
                         ...form,
-                        physics_test_series_id: e.target.value,
-                        test_series_id: e.target.value,
-                        mathematics_test_series_id: form.same_series_for_both ? e.target.value : form.mathematics_test_series_id
+                        same_series_for_both: e.target.checked,
+                        mathematics_test_series_id: e.target.checked ? form.physics_test_series_id : form.mathematics_test_series_id
                       })}
-                      required
-                      className="w-full border rounded-lg px-4 py-3 outline-none focus:ring-2 focus:ring-blue-400 bg-white"
-                    >
-                      <option value="">Select Physics Test Series</option>
-                      {series.map((s) => <option key={s.id} value={s.id}>{s.name}</option>)}
-                    </select>
-                  </div>
-                  <div>
-                    <label className="block text-sm font-medium text-gray-700 mb-1">Mathematics Test Series *</label>
-                    <select
-                      value={form.mathematics_test_series_id}
-                      onChange={(e) => setForm({ ...form, mathematics_test_series_id: e.target.value, same_series_for_both: false })}
-                      required
-                      className="w-full border rounded-lg px-4 py-3 outline-none focus:ring-2 focus:ring-blue-400 bg-white"
-                    >
-                      <option value="">Select Mathematics Test Series</option>
-                      {series.map((s) => <option key={s.id} value={s.id}>{s.name}</option>)}
-                    </select>
-                  </div>
+                      className="h-4 w-4"
+                    />
+                    Same for both
+                  </label>
+                )}
+                <div className="grid grid-cols-1 md:grid-cols-2 gap-4">
+                  {(!admissionEnquiryId || form.subjects === "Physics" || form.subjects === "Both") && (
+                    <div>
+                      <label className="block text-sm font-medium text-gray-700 mb-1">Physics Test Series *</label>
+                      <select
+                        value={form.physics_test_series_id}
+                        onChange={(e) => setForm({
+                          ...form,
+                          physics_test_series_id: e.target.value,
+                          test_series_id: e.target.value,
+                          mathematics_test_series_id: form.same_series_for_both || (admissionEnquiryId && form.subjects === "Physics")
+                            ? e.target.value
+                            : form.mathematics_test_series_id
+                        })}
+                        required
+                        className="w-full border rounded-lg px-4 py-3 outline-none focus:ring-2 focus:ring-blue-400 bg-white"
+                      >
+                        <option value="">Select Physics Test Series</option>
+                        {series.map((s) => <option key={s.id} value={s.id}>{s.name}</option>)}
+                      </select>
+                    </div>
+                  )}
+                  {(!admissionEnquiryId || form.subjects === "Mathematics" || form.subjects === "Both") && (
+                    <div>
+                      <label className="block text-sm font-medium text-gray-700 mb-1">Mathematics Test Series *</label>
+                      <select
+                        value={form.mathematics_test_series_id}
+                        onChange={(e) => setForm({
+                          ...form,
+                          mathematics_test_series_id: e.target.value,
+                          physics_test_series_id: admissionEnquiryId && form.subjects === "Mathematics"
+                            ? e.target.value
+                            : form.physics_test_series_id,
+                          same_series_for_both: false
+                        })}
+                        required
+                        className="w-full border rounded-lg px-4 py-3 outline-none focus:ring-2 focus:ring-blue-400 bg-white"
+                      >
+                        <option value="">Select Mathematics Test Series</option>
+                        {series.map((s) => <option key={s.id} value={s.id}>{s.name}</option>)}
+                      </select>
+                    </div>
+                  )}
                 </div>
               </div>
 
