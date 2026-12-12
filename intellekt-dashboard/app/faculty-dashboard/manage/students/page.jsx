@@ -1439,13 +1439,19 @@ setBoardFilter("");
                   {["MATHEMATICS", "BOTH"].includes(selectedSubjectOption) && (
                     <div>
                       <label className="block text-sm font-medium text-gray-700 mb-1">Mathematics Test Day</label>
-                      <input type="date" name="mathematics_test_day" value={form.mathematics_test_day} onChange={handleInputChange} required className="w-full border rounded-lg px-4 py-3 bg-white" />
+                      <select name="mathematics_test_day" value={form.mathematics_test_day} onChange={handleInputChange} required className="w-full border rounded-lg px-4 py-3 bg-white">
+                        <option value="">Select Mathematics Test Day</option>
+                        {["Sunday", "Monday", "Tuesday"].map((day) => <option key={day} value={day}>{day}</option>)}
+                      </select>
                     </div>
                   )}
                   {["PHYSICS", "BOTH"].includes(selectedSubjectOption) && (
                     <div>
                       <label className="block text-sm font-medium text-gray-700 mb-1">Physics Test Day</label>
-                      <input type="date" name="physics_test_day" value={form.physics_test_day} onChange={handleInputChange} required className="w-full border rounded-lg px-4 py-3 bg-white" />
+                      <select name="physics_test_day" value={form.physics_test_day} onChange={handleInputChange} required className="w-full border rounded-lg px-4 py-3 bg-white">
+                        <option value="">Select Physics Test Day</option>
+                        {["Sunday", "Monday", "Tuesday"].map((day) => <option key={day} value={day}>{day}</option>)}
+                      </select>
                     </div>
                   )}
                 </div>
