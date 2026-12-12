@@ -9235,8 +9235,15 @@ async function startServer() {
   await pool.query(`
     ALTER TABLE public.students
       ADD COLUMN IF NOT EXISTS test_writing_day VARCHAR(10),
-      ADD COLUMN IF NOT EXISTS mathematics_test_day DATE,
-      ADD COLUMN IF NOT EXISTS physics_test_day DATE
+      ADD COLUMN IF NOT EXISTS mathematics_test_day VARCHAR(10),
+      ADD COLUMN IF NOT EXISTS physics_test_day VARCHAR(10)
+  `);
+  await pool.query(`
+    ALTER TABLE public.students
+      ALTER COLUMN mathematics_test_day TYPE VARCHAR(10)
+        USING CASE WHEN mathematics_test_day IS NULL THEN NULL ELSE TRIM(TO_CHAR(mathematics_test_day, 'Day')) END,
+      ALTER COLUMN physics_test_day TYPE VARCHAR(10)
+        USING CASE WHEN physics_test_day IS NULL THEN NULL ELSE TRIM(TO_CHAR(physics_test_day, 'Day')) END
   `);
   await pool.query(`
     ALTER TABLE public.test_batch_students
