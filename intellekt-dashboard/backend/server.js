@@ -3610,6 +3610,8 @@ app.post('/students', async (req, res) => {
 			date_of_birth,
 			batch,
 			test_writing_day,
+			mathematics_test_day,
+			physics_test_day,
 			academic_year_from,
 			academic_year_to,
 			parent_name,
@@ -3679,13 +3681,15 @@ app.post('/students', async (req, res) => {
 			date_of_birth,
 			batch,
 			test_writing_day,
+			mathematics_test_day,
+			physics_test_day,
 			academic_year_from,
 			academic_year_to,
 			parent_name,
 			secondary_contact,
 			reference
 		)
-		VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12,$13,$14,$15,$16)
+		VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12,$13,$14,$15,$16,$17,$18)
 		`,
 			[
 				newRoll,
@@ -3699,6 +3703,8 @@ app.post('/students', async (req, res) => {
 				date_of_birth || null,
 				batch || 'Regular Batch',
 				(batch || 'Regular Batch') === 'Regular Batch' && ['Sunday', 'Monday', 'Tuesday'].includes(test_writing_day) ? test_writing_day : null,
+				(batch || 'Regular Batch') === 'Regular Batch' ? mathematics_test_day || null : null,
+				(batch || 'Regular Batch') === 'Regular Batch' ? physics_test_day || null : null,
 				academic_year_from || null,
 				academic_year_to || null,
 				parent_name || null,
@@ -9228,7 +9234,9 @@ async function startServer() {
   `);
   await pool.query(`
     ALTER TABLE public.students
-      ADD COLUMN IF NOT EXISTS test_writing_day VARCHAR(10)
+      ADD COLUMN IF NOT EXISTS test_writing_day VARCHAR(10),
+      ADD COLUMN IF NOT EXISTS mathematics_test_day DATE,
+      ADD COLUMN IF NOT EXISTS physics_test_day DATE
   `);
   await pool.query(`
     ALTER TABLE public.test_batch_students
