@@ -9243,7 +9243,18 @@ async function startServer() {
       ALTER COLUMN mathematics_test_day TYPE VARCHAR(10)
         USING CASE
           WHEN mathematics_test_day IS NULL THEN NULL
-          WHEN mathematics_test_day::text ~ '^\\d{4}-\\d{2}-\\d{2}
+          WHEN mathematics_test_day::text LIKE '____-__-__'
+            THEN TRIM(TO_CHAR(mathematics_test_day::text::date, 'Day'))
+          ELSE mathematics_test_day::text
+        END,
+      ALTER COLUMN physics_test_day TYPE VARCHAR(10)
+        USING CASE
+          WHEN physics_test_day IS NULL THEN NULL
+          WHEN physics_test_day::text LIKE '____-__-__'
+            THEN TRIM(TO_CHAR(physics_test_day::text::date, 'Day'))
+          ELSE physics_test_day::text
+        END
+  `);
   await pool.query(`
     ALTER TABLE public.test_batch_students
       ADD COLUMN IF NOT EXISTS date_of_birth DATE,
