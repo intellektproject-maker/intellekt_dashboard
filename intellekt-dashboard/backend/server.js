@@ -9241,9 +9241,133 @@ async function startServer() {
   await pool.query(`
     ALTER TABLE public.students
       ALTER COLUMN mathematics_test_day TYPE VARCHAR(10)
-        USING CASE WHEN mathematics_test_day IS NULL THEN NULL ELSE TRIM(TO_CHAR(mathematics_test_day, 'Day')) END,
+        USING CASE
+          WHEN mathematics_test_day IS NULL THEN NULL
+          WHEN mathematics_test_day::text ~ '^\\d{4}-\\d{2}-\\d{2}
+  await pool.query(`
+    ALTER TABLE public.test_batch_students
+      ADD COLUMN IF NOT EXISTS date_of_birth DATE,
+      ADD COLUMN IF NOT EXISTS academic_year_from VARCHAR(4),
+      ADD COLUMN IF NOT EXISTS academic_year_to VARCHAR(4),
+      ADD COLUMN IF NOT EXISTS parent_name VARCHAR(150),
+      ADD COLUMN IF NOT EXISTS secondary_contact VARCHAR(20),
+      ADD COLUMN IF NOT EXISTS reference VARCHAR(150)
+  `);
+  // Keep faculty notification archive endpoints compatible with existing databases.
+  // The archived_at column is required by the inbox, archive, restore and 30-day cleanup routes.
+  await pool.query(`
+    ALTER TABLE public.faculty_notifications
+      ADD COLUMN IF NOT EXISTS archived_at TIMESTAMPTZ
+  `);
+  await pool.query(`
+    CREATE INDEX IF NOT EXISTS idx_faculty_notifications_active
+      ON public.faculty_notifications (faculty_id, created_at DESC)
+      WHERE archived_at IS NULL
+  `);
+  await pool.query(`
+    CREATE INDEX IF NOT EXISTS idx_faculty_notifications_archived
+      ON public.faculty_notifications (faculty_id, archived_at DESC)
+      WHERE archived_at IS NOT NULL
+  `);
+
+  await ensureStudentDeviceTokensTable();
+
+  const facultyNotificationService = require('./faculty-notification-service');
+
+  testBatchPushWorker = createTestBatchPushWorker({
+    pool,
+    sendToStudent,
+    sendToFaculty: facultyNotificationService.sendToFaculty,
+    createFacultyNotification: facultyNotificationService.createFacultyNotification,
+  });
+  testBatchPushWorker.start();
+
+  // Run at startup, then once per minute. The daily-task advisory lock and
+  // overdue notification ledger make repeated scheduler/API runs safe.
+  runFacultyTaskNotificationJobs();
+  setInterval(runFacultyTaskNotificationJobs, 60 * 1000).unref();
+
+  app.listen(PORT, '0.0.0.0', () => {
+    console.log(`Server running on port ${PORT}`);
+  });
+}
+
+startServer().catch((error) => {
+  console.error('Server startup failed:', error);
+  process.exit(1);
+});
+
+process.on('SIGTERM', () => {
+  if (testBatchPushWorker) testBatchPushWorker.stop();
+});
+
+            THEN TRIM(TO_CHAR(mathematics_test_day::text::date, 'Day'))
+          ELSE mathematics_test_day::text
+        END,
       ALTER COLUMN physics_test_day TYPE VARCHAR(10)
-        USING CASE WHEN physics_test_day IS NULL THEN NULL ELSE TRIM(TO_CHAR(physics_test_day, 'Day')) END
+        USING CASE
+          WHEN physics_test_day IS NULL THEN NULL
+          WHEN physics_test_day::text ~ '^\\d{4}-\\d{2}-\\d{2}
+  await pool.query(`
+    ALTER TABLE public.test_batch_students
+      ADD COLUMN IF NOT EXISTS date_of_birth DATE,
+      ADD COLUMN IF NOT EXISTS academic_year_from VARCHAR(4),
+      ADD COLUMN IF NOT EXISTS academic_year_to VARCHAR(4),
+      ADD COLUMN IF NOT EXISTS parent_name VARCHAR(150),
+      ADD COLUMN IF NOT EXISTS secondary_contact VARCHAR(20),
+      ADD COLUMN IF NOT EXISTS reference VARCHAR(150)
+  `);
+  // Keep faculty notification archive endpoints compatible with existing databases.
+  // The archived_at column is required by the inbox, archive, restore and 30-day cleanup routes.
+  await pool.query(`
+    ALTER TABLE public.faculty_notifications
+      ADD COLUMN IF NOT EXISTS archived_at TIMESTAMPTZ
+  `);
+  await pool.query(`
+    CREATE INDEX IF NOT EXISTS idx_faculty_notifications_active
+      ON public.faculty_notifications (faculty_id, created_at DESC)
+      WHERE archived_at IS NULL
+  `);
+  await pool.query(`
+    CREATE INDEX IF NOT EXISTS idx_faculty_notifications_archived
+      ON public.faculty_notifications (faculty_id, archived_at DESC)
+      WHERE archived_at IS NOT NULL
+  `);
+
+  await ensureStudentDeviceTokensTable();
+
+  const facultyNotificationService = require('./faculty-notification-service');
+
+  testBatchPushWorker = createTestBatchPushWorker({
+    pool,
+    sendToStudent,
+    sendToFaculty: facultyNotificationService.sendToFaculty,
+    createFacultyNotification: facultyNotificationService.createFacultyNotification,
+  });
+  testBatchPushWorker.start();
+
+  // Run at startup, then once per minute. The daily-task advisory lock and
+  // overdue notification ledger make repeated scheduler/API runs safe.
+  runFacultyTaskNotificationJobs();
+  setInterval(runFacultyTaskNotificationJobs, 60 * 1000).unref();
+
+  app.listen(PORT, '0.0.0.0', () => {
+    console.log(`Server running on port ${PORT}`);
+  });
+}
+
+startServer().catch((error) => {
+  console.error('Server startup failed:', error);
+  process.exit(1);
+});
+
+process.on('SIGTERM', () => {
+  if (testBatchPushWorker) testBatchPushWorker.stop();
+});
+
+            THEN TRIM(TO_CHAR(physics_test_day::text::date, 'Day'))
+          ELSE physics_test_day::text
+        END
   `);
   await pool.query(`
     ALTER TABLE public.test_batch_students
