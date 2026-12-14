@@ -8889,16 +8889,30 @@ app.get('/test-batch/student/:rollNo', async (req, res) => {
       return res.status(400).json({ error: 'Invalid student roll number' });
     }
 
+    await ensureTestBatchSubjectSeriesSchema();
     let student = await pool.query(
-      'SELECT roll_no, name, class, board FROM public.students WHERE UPPER(TRIM(roll_no)) = UPPER(TRIM($1)) LIMIT 1',
+      `SELECT
+         COALESCE(tbs.roll_no, s.roll_no) AS roll_no,
+         COALESCE(tbs.name, s.name) AS name,
+         COALESCE(tbs.class, s.class) AS class,
+         COALESCE(tbs.board, s.board) AS board,
+         tbs.subjects,
+         legacy_series.name AS test_series_name,
+         physics_series.name AS physics_test_series_name,
+         mathematics_series.name AS mathematics_test_series_name
+       FROM public.test_batch_students tbs
+       FULL OUTER JOIN public.students s
+         ON UPPER(TRIM(s.roll_no)) = UPPER(TRIM(tbs.roll_no))
+       LEFT JOIN public.test_series legacy_series
+         ON legacy_series.id = tbs.test_series_id
+       LEFT JOIN public.test_series physics_series
+         ON physics_series.id = tbs.physics_test_series_id
+       LEFT JOIN public.test_series mathematics_series
+         ON mathematics_series.id = tbs.mathematics_test_series_id
+       WHERE UPPER(TRIM(COALESCE(tbs.roll_no, s.roll_no))) = UPPER(TRIM($1))
+       LIMIT 1`,
       [roll]
     );
-    if (student.rows.length === 0) {
-      student = await pool.query(
-        'SELECT roll_no, name, class, board FROM public.test_batch_students WHERE UPPER(TRIM(roll_no)) = UPPER(TRIM($1)) LIMIT 1',
-        [roll]
-      );
-    }
     if (student.rows.length === 0) {
       return res.status(404).json({ error: 'Student not found' });
     }
@@ -8929,7 +8943,7 @@ app.get('/test-batch/student/:rollNo', async (req, res) => {
     const total = attendance.length;
     const present = attendance.filter((row) => row.status === 'Present').length;
     return res.json({
-      student: { ...student.rows[0], test_series_name: null },
+      student: student.rows[0],
       marks: marksResult.rows.map(marksComputedFields),
       attendance,
       attendancePercentage: total ? (present / total) * 100 : 0
