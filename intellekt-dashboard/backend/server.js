@@ -8806,14 +8806,21 @@ app.get('/test-batch/dashboard', requireTestBatchAttendanceMarksAccess, async (r
 app.get('/test-batch/student/:roll_no', async (req,res) => {
   try {
     await ensureRecordAuditSchema();
+    await ensureTestBatchSubjectSeriesSchema();
     const roll=String(req.params.roll_no).toUpperCase().trim();
     if(!/^(?:IAT|(?:\d{2,4})?IA)\d{3,}$/.test(roll)) return res.status(400).json({error:'Invalid Test Batch roll number'});
 
     const studentResult=await pool.query(
       'SELECT s.roll_no,s.name,s.class,s.board,s.mode_of_education,s.phone,s.email,s.school_name,s.subjects,' +
       's.date_of_birth,s.academic_year_from,s.academic_year_to,s.parent_name,s.secondary_contact,s.reference,' +
-      's.test_series_id,ts.name AS test_series_name FROM test_batch_students s ' +
-      'JOIN test_series ts ON ts.id=s.test_series_id WHERE s.roll_no=$1',
+      's.test_series_id,legacy_series.name AS test_series_name,' +
+      's.physics_test_series_id,physics_series.name AS physics_test_series_name,' +
+      's.mathematics_test_series_id,mathematics_series.name AS mathematics_test_series_name ' +
+      'FROM test_batch_students s ' +
+      'LEFT JOIN test_series legacy_series ON legacy_series.id=s.test_series_id ' +
+      'LEFT JOIN test_series physics_series ON physics_series.id=s.physics_test_series_id ' +
+      'LEFT JOIN test_series mathematics_series ON mathematics_series.id=s.mathematics_test_series_id ' +
+      'WHERE UPPER(TRIM(s.roll_no))=UPPER(TRIM($1))',
       [roll]
     );
 
