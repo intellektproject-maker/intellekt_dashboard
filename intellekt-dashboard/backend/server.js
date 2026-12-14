@@ -3510,6 +3510,26 @@ app.get('/students-by-class/:class', async (req, res) => {
 		res.status(500).json({ error: 'Database error' });
 	}
 });
+// Return the most recently added Regular Student roll number for mobile admission.
+app.get('/students/last-roll-number', async (req, res) => {
+  try {
+    const result = await pool.query(`
+      SELECT roll_no
+      FROM students
+      WHERE roll_no IS NOT NULL
+        AND TRIM(roll_no) <> ''
+      ORDER BY created_at DESC NULLS LAST, roll_no DESC
+      LIMIT 1
+    `);
+    res.json({
+      last_roll_no: result.rows[0]?.roll_no ?? null
+    });
+  } catch (err) {
+    console.error('GET /students/last-roll-number error:', err);
+    res.status(500).json({ error: 'Failed to fetch the last regular student roll number' });
+  }
+});
+
 app.get('/students/:value', async (req, res) => {
 	const { value } = req.params;
 	const upperValue = String(value).toUpperCase();
