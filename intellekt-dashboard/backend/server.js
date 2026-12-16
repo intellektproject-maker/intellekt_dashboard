@@ -9286,6 +9286,17 @@ registerRecordEditRoutes(app, pool);
 registerTestBatchEditRequestRoutes(app, pool);
 
 async function startServer() {
+  // Persistent counters keep academic-year roll numbers unique and prevent
+  // deleted student records from causing a previously issued number to be reused.
+  await pool.query(`
+    CREATE TABLE IF NOT EXISTS public.student_roll_number_sequences (
+      academic_year_start VARCHAR(4) NOT NULL,
+      department_code VARCHAR(6) NOT NULL,
+      last_sequence BIGINT NOT NULL DEFAULT 0 CHECK (last_sequence >= 0),
+      updated_at TIMESTAMPTZ NOT NULL DEFAULT CURRENT_TIMESTAMP,
+      PRIMARY KEY (academic_year_start, department_code)
+    )
+  `);
   await pool.query(`
     ALTER TABLE public.faculty_tasks
       ADD COLUMN IF NOT EXISTS test_code TEXT
