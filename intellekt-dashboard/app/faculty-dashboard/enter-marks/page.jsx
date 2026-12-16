@@ -2,6 +2,7 @@
 
 import { Suspense, useCallback, useEffect, useMemo, useState } from "react";
 import { useSearchParams } from "next/navigation";
+import { ACADEMIC_YEAR_OPTIONS, filterStudentsByAcademicYear } from "../utils/academicYear";
 
 const API_BASE =
   process.env.NEXT_PUBLIC_API_BASE ||
@@ -37,6 +38,7 @@ function MarksPageContent() {
   const [filterClass, setFilterClass] = useState("");
   const [filterBoard, setFilterBoard] = useState("");
   const [filterSubject, setFilterSubject] = useState("");
+  const [selectedAcademicYear, setSelectedAcademicYear] = useState("");
 
   const totalMarks = manualTotal
     ? Number(manualTotal)
@@ -119,8 +121,13 @@ function MarksPageContent() {
     return "Needs Improvement";
   }
 
-  async function loadStudents() {
+  async function loadStudents(academicYearOverride = selectedAcademicYear) {
+    const yearToUse = String(academicYearOverride || "").trim();
     let hasError = false;
+    if (!yearToUse) {
+      alert("Select academic year");
+      return;
+    }
     if (!testCode || !selectedTest) {
       setTestCodeError("Select test code");
       hasError = true;
@@ -149,8 +156,14 @@ function MarksPageContent() {
       if (!studentsRes.ok) throw new Error(studentsData.error || "Students loading failed");
       if (!marksRes.ok) throw new Error(marksData.error || "Existing marks loading failed");
 
-      const studentList = Array.isArray(studentsData) ? studentsData : [];
-      const existing = Array.isArray(marksData) ? marksData : [];
+      const studentList = filterStudentsByAcademicYear(
+        Array.isArray(studentsData) ? studentsData : [],
+        yearToUse
+      );
+      const allowedRolls = new Set(studentList.map((student) => String(student.roll_no).trim().toUpperCase()));
+      const existing = (Array.isArray(marksData) ? marksData : []).filter((item) =>
+        allowedRolls.has(String(item.roll_no).trim().toUpperCase())
+      );
       const marksMap = {};
       const commentsMap = {};
       const savedMap = {};
@@ -537,7 +550,28 @@ function MarksPageContent() {
             </div>
           </div>
 
-          <div className="grid grid-cols-1 gap-5 md:grid-cols-4">
+          <div className="grid grid-cols-1 gap-5 md:grid-cols-5">
+            <div>
+              <label className="mb-2 block text-sm font-semibold text-gray-700">Academic Year</label>
+              <select
+                value={selectedAcademicYear}
+                onChange={(e) => {
+                  const value = e.target.value;
+                  setSelectedAcademicYear(value);
+                  if (value && testCode && selectedTest && Number(totalMarks) > 0) {
+                    loadStudents(value);
+                  } else {
+                    resetTable();
+                  }
+                }}
+                className="w-full rounded-lg border border-gray-300 px-4 py-3"
+              >
+                <option value="">Select Academic Year</option>
+                {ACADEMIC_YEAR_OPTIONS.map((year) => (
+                  <option key={year.value} value={year.value}>{year.label}</option>
+                ))}
+              </select>
+            </div>
             <div>
               <label className="mb-2 block text-sm font-semibold text-gray-700">Test Code</label>
               <select value={testCode} onChange={(e) => handleTestCode(e.target.value)} disabled={loadingTests} className={`w-full rounded-lg border px-4 py-3 outline-none focus:ring-2 focus:ring-blue-500 ${testCodeError ? "border-red-500" : "border-gray-300"}`}>
