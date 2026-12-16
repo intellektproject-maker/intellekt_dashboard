@@ -9293,6 +9293,138 @@ async function startServer() {
       PRIMARY KEY (academic_year_start, department_code)
     )
   `);
+  // Keep legacy IAT IDs valid and allow academic-year Test Batch IDs.
+  await pool.query(`
+    ALTER TABLE public.test_batch_students
+      DROP CONSTRAINT IF EXISTS chk_test_batch_roll_no
+  `);
+  await pool.query(`
+    ALTER TABLE public.test_batch_students
+      ADD CONSTRAINT chk_test_batch_roll_no
+      CHECK (roll_no ~ '^(IAT[0-9]{3,}|[0-9]{2}IAT[0-9]{3,})
+  // Preserve previously assigned test codes, which the old form stored
+  // in subject_name, while normalizing the new subject field.
+  await pool.query(`
+    UPDATE public.faculty_tasks
+    SET test_code = CASE
+          WHEN NULLIF(TRIM(test_code), '') IS NULL
+           AND NULLIF(TRIM(subject_name), '') IS NOT NULL
+           AND LOWER(TRIM(subject_name)) NOT IN ('maths', 'physics', 'other')
+          THEN TRIM(subject_name)
+          ELSE test_code
+        END,
+        subject_name = CASE
+          WHEN UPPER(TRIM(COALESCE(subject_name, ''))) ~ '^[SCI](7|8|9|10|11|12)M'
+            THEN 'Maths'
+          WHEN UPPER(TRIM(COALESCE(subject_name, ''))) ~ '^[SCI](7|8|9|10|11|12)P'
+            THEN 'Physics'
+          WHEN LOWER(TRIM(COALESCE(subject_name, ''))) IN ('maths', 'physics', 'other')
+            THEN CASE LOWER(TRIM(subject_name))
+              WHEN 'maths' THEN 'Maths'
+              WHEN 'physics' THEN 'Physics'
+              ELSE 'Other'
+            END
+          WHEN NULLIF(TRIM(subject_name), '') IS NOT NULL
+            THEN 'Other'
+          ELSE subject_name
+        END
+    WHERE NULLIF(TRIM(subject_name), '') IS NOT NULL
+  `);
+  await pool.query(`
+    CREATE TABLE IF NOT EXISTS public.enquiry_admission_drafts (
+      enquiry_id BIGINT PRIMARY KEY,
+      draft_data JSONB NOT NULL DEFAULT '{}'::jsonb,
+      updated_at TIMESTAMPTZ NOT NULL DEFAULT CURRENT_TIMESTAMP
+    )
+  `);
+  // Keep public enquiry submissions compatible with databases created before
+  // the latest enquiry form fields were introduced.
+  await pool.query(`
+    ALTER TABLE public.enquiries
+      ADD COLUMN IF NOT EXISTS admission_token TEXT,
+      ADD COLUMN IF NOT EXISTS admission_started_at TIMESTAMPTZ,
+      ADD COLUMN IF NOT EXISTS batch VARCHAR(30) DEFAULT 'Regular Batch',
+      ADD COLUMN IF NOT EXISTS test_writing_day VARCHAR(10),
+      ADD COLUMN IF NOT EXISTS date_of_birth DATE,
+      ADD COLUMN IF NOT EXISTS academic_year_from VARCHAR(4),
+      ADD COLUMN IF NOT EXISTS academic_year_to VARCHAR(4),
+      ADD COLUMN IF NOT EXISTS parent_name VARCHAR(150),
+      ADD COLUMN IF NOT EXISTS secondary_contact VARCHAR(20),
+      ADD COLUMN IF NOT EXISTS area VARCHAR(150),
+      ADD COLUMN IF NOT EXISTS mode_of_education VARCHAR(50),
+      ADD COLUMN IF NOT EXISTS reference VARCHAR(150)
+  `);
+  await pool.query(`
+    ALTER TABLE public.students
+      ADD COLUMN IF NOT EXISTS test_writing_day VARCHAR(10),
+      ADD COLUMN IF NOT EXISTS mathematics_test_day VARCHAR(10),
+      ADD COLUMN IF NOT EXISTS physics_test_day VARCHAR(10)
+  `);
+  await pool.query(`
+    ALTER TABLE public.students
+      ALTER COLUMN mathematics_test_day TYPE VARCHAR(10)
+        USING mathematics_test_day::text,
+      ALTER COLUMN physics_test_day TYPE VARCHAR(10)
+        USING physics_test_day::text
+  `);
+  await pool.query(`
+    ALTER TABLE public.test_batch_students
+      ADD COLUMN IF NOT EXISTS date_of_birth DATE,
+      ADD COLUMN IF NOT EXISTS academic_year_from VARCHAR(4),
+      ADD COLUMN IF NOT EXISTS academic_year_to VARCHAR(4),
+      ADD COLUMN IF NOT EXISTS parent_name VARCHAR(150),
+      ADD COLUMN IF NOT EXISTS secondary_contact VARCHAR(20),
+      ADD COLUMN IF NOT EXISTS reference VARCHAR(150)
+  `);
+  // Keep faculty notification archive endpoints compatible with existing databases.
+  // The archived_at column is required by the inbox, archive, restore and 30-day cleanup routes.
+  await pool.query(`
+    ALTER TABLE public.faculty_notifications
+      ADD COLUMN IF NOT EXISTS archived_at TIMESTAMPTZ
+  `);
+  await pool.query(`
+    CREATE INDEX IF NOT EXISTS idx_faculty_notifications_active
+      ON public.faculty_notifications (faculty_id, created_at DESC)
+      WHERE archived_at IS NULL
+  `);
+  await pool.query(`
+    CREATE INDEX IF NOT EXISTS idx_faculty_notifications_archived
+      ON public.faculty_notifications (faculty_id, archived_at DESC)
+      WHERE archived_at IS NOT NULL
+  `);
+
+  await ensureStudentDeviceTokensTable();
+
+  const facultyNotificationService = require('./faculty-notification-service');
+
+  testBatchPushWorker = createTestBatchPushWorker({
+    pool,
+    sendToStudent,
+    sendToFaculty: facultyNotificationService.sendToFaculty,
+    createFacultyNotification: facultyNotificationService.createFacultyNotification,
+  });
+  testBatchPushWorker.start();
+
+  // Run at startup, then once per minute. The daily-task advisory lock and
+  // overdue notification ledger make repeated scheduler/API runs safe.
+  runFacultyTaskNotificationJobs();
+  setInterval(runFacultyTaskNotificationJobs, 60 * 1000).unref();
+
+  app.listen(PORT, '0.0.0.0', () => {
+    console.log(`Server running on port ${PORT}`);
+  });
+}
+
+startServer().catch((error) => {
+  console.error('Server startup failed:', error);
+  process.exit(1);
+});
+
+process.on('SIGTERM', () => {
+  if (testBatchPushWorker) testBatchPushWorker.stop();
+});
+)
+  `);
   await pool.query(`
     ALTER TABLE public.faculty_tasks
       ADD COLUMN IF NOT EXISTS test_code TEXT
