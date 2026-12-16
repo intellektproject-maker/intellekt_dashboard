@@ -2,6 +2,7 @@
 
 import { useEffect, useState, Suspense } from 'react';
 import { useSearchParams } from 'next/navigation';
+import { ACADEMIC_YEAR_OPTIONS, filterStudentsByAcademicYear } from '../utils/academicYear';
 
 const API_BASE =
   process.env.NEXT_PUBLIC_API_BASE ||
@@ -41,6 +42,7 @@ function EnterAttendancePageInner() {
   const [attendanceFrozen, setAttendanceFrozen] = useState(false);
   const [editingKeys, setEditingKeys] = useState({});
   const [editRequests, setEditRequests] = useState([]);
+  const [selectedAcademicYear, setSelectedAcademicYear] = useState('');
 
   useEffect(() => {
     setSelectedDate(new Date().toISOString().split('T')[0]);
@@ -78,7 +80,13 @@ function EnterAttendancePageInner() {
     }
   }
 
-  async function loadStudents() {
+  async function loadStudents(academicYearOverride = selectedAcademicYear) {
+  const yearToUse = String(academicYearOverride || '').trim();
+  if (!yearToUse) {
+    alert('Please select academic year');
+    return;
+  }
+
   if (!selectedDate) {
     alert('Please select a date');
     return;
@@ -124,7 +132,7 @@ function EnterAttendancePageInner() {
       return;
     }
 
-    const studentList = data.students || [];
+    const studentList = filterStudentsByAcademicYear(data.students || [], yearToUse);
 
     setStudents(studentList);
 
@@ -380,7 +388,28 @@ function EnterAttendancePageInner() {
       </h1>
 
       <div className="bg-white shadow-md rounded-xl border border-gray-200 p-6 mb-6">
-        <div className="grid grid-cols-1 md:grid-cols-4 gap-4">
+        <div className="grid grid-cols-1 md:grid-cols-5 gap-4">
+          <select
+            value={selectedAcademicYear}
+            onChange={(e) => {
+              const value = e.target.value;
+              setSelectedAcademicYear(value);
+              if (value && selectedDate && (isSunday || (classBoard && subject))) {
+                loadStudents(value);
+              } else {
+                setStudents([]);
+                setAttendance({});
+                setAttendanceFrozen(false);
+              }
+            }}
+            className="border rounded-lg px-4 py-3"
+          >
+            <option value=''>Select Academic Year</option>
+            {ACADEMIC_YEAR_OPTIONS.map((year) => (
+              <option key={year.value} value={year.value}>{year.label}</option>
+            ))}
+          </select>
+
           <select
             value={classBoard}
             disabled={isSunday}
