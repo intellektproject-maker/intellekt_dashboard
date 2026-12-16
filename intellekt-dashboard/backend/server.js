@@ -3685,7 +3685,8 @@ app.post('/students', async (req, res) => {
 			next_due
 		} = req.body;
 
-		const cleanRollNo = String(roll_no || '').trim();
+		const requestedRollNo = String(roll_no || '').trim();
+		let cleanRollNo = requestedRollNo;
 		if (!cleanRollNo) {
 			return res.status(400).json({ error: 'Roll number is required' });
 		}
@@ -3716,6 +3717,16 @@ app.post('/students', async (req, res) => {
 				return res.status(409).json({ error: 'This admission session expired or is no longer active. Reopen the enquiry and try again.' });
 			}
 		}
+		if ((batch || 'Regular Batch') === 'Regular Batch') {
+			try {
+				const academicYear = String(academic_year_from || '') + '-' + String(academic_year_to || '');
+				parseAcademicYearRange(academicYear);
+				cleanRollNo = await generateRollNumber(client, academicYear, { reserve: true });
+			} catch (yearError) {
+				await client.query('ROLLBACK');
+				return res.status(400).json({ error: yearError.message || 'Select a valid academic year.' });
+			}
+		}
 
 		const duplicateRoll = await client.query(
 			'SELECT 1 FROM students WHERE UPPER(TRIM(roll_no)) = UPPER(TRIM($1)) LIMIT 1',
@@ -3727,7 +3738,7 @@ app.post('/students', async (req, res) => {
 		}
 
 		const newRoll = cleanRollNo;
-		const finalPassword = password && String(password).trim() !== '' ? String(password).trim() : newRoll;
+		const finalPassword = password && String(password).trim() !== '' && String(password).trim() !== requestedRollNo ? String(password).trim() : newRoll;
 
 		await client.query(
 			`
