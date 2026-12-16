@@ -3685,7 +3685,7 @@ app.post('/students', async (req, res) => {
 
 		const requestedRollNo = String(roll_no || '').trim();
 		let cleanRollNo = requestedRollNo;
-		if (!cleanRollNo) {
+		if ((batch || 'Regular Batch') !== 'Regular Batch' && !cleanRollNo) {
 			return res.status(400).json({ error: 'Roll number is required' });
 		}
 
