@@ -1269,7 +1269,7 @@ setBoardFilter("");
                   ) : (
                     <p className="mt-1 text-xs text-gray-500">Enter a unique roll number in any format.</p>
                   );
-                })()}}
+                })()}
                 {rollNoCheck.exists && (
                   <p role="alert" className="mt-1 text-sm font-medium text-red-600">
                     {rollNoCheck.message || "This roll number already exists."}
