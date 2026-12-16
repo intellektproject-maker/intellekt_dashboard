@@ -3533,7 +3533,7 @@ app.get('/students/last-roll-number', async (req, res) => {
 // Academic-year based Regular Student roll numbers. Configure the department
 // code with ROLL_NUMBER_DEPT_CODE; it defaults to IA.
 function parseAcademicYearRange(value) {
-  const match = String(value || '').trim().match(/^(\d{4})-(\d{4})$/);
+  const match = String(value || '').trim().match(/^(\\d{4})-(\\d{4})$/);
   if (!match || Number(match[2]) !== Number(match[1]) + 1) {
     throw new Error('Academic year must use YYYY-YYYY format with consecutive years (for example, 2027-2028).');
   }
