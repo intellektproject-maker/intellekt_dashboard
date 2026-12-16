@@ -148,6 +148,52 @@ const [boardFilter, setBoardFilter] = useState("");
     return () => { cancelled = true; };
   }, [admissionEnquiryId, admissionToken, subjects, prefillLoadedId]);
 
+  // Preview the next Regular Student roll number whenever the academic year changes.
+  useEffect(() => {
+    if (form.batch !== "Regular Batch" || editingRollNo) return;
+    const from = String(form.academic_year_from || "").trim();
+    const to = String(form.academic_year_to || "").trim();
+    if (!from || !to) {
+      setRollNoCheck({ checking: false, exists: false, message: "" });
+      setForm((prev) => ({
+        ...prev,
+        roll_no: "",
+        password: prev.password === prev.roll_no ? "" : prev.password,
+      }));
+      return;
+    }
+
+    let cancelled = false;
+    setRollNoCheck({ checking: true, exists: false, message: "Generating roll number..." });
+    (async () => {
+      try {
+        const academicYear = `${from}-${to}`;
+        const response = await fetch(
+          `${API_BASE}/api/enquiry/next-roll-number?academicYear=${encodeURIComponent(academicYear)}`,
+          { cache: "no-store" }
+        );
+        const data = await response.json().catch(() => ({}));
+        if (!response.ok) throw new Error(data.error || "Unable to generate roll number");
+        if (cancelled) return;
+        setForm((prev) => ({
+          ...prev,
+          roll_no: data.roll_no,
+          password: !prev.password || prev.password === prev.roll_no ? data.roll_no : prev.password,
+        }));
+        setRollNoCheck({ checking: false, exists: false, message: "" });
+      } catch (error) {
+        if (cancelled) return;
+        setForm((prev) => ({
+          ...prev,
+          roll_no: "",
+          password: prev.password === prev.roll_no ? "" : prev.password,
+        }));
+        setRollNoCheck({ checking: false, exists: false, message: error.message || "Unable to generate roll number" });
+      }
+    })();
+    return () => { cancelled = true; };
+  }, [form.academic_year_from, form.academic_year_to, form.batch, editingRollNo]);
+
   useEffect(() => {
     setCurrentPage(1);
 }, [search, classFilter, boardFilter]);
@@ -1191,12 +1237,18 @@ setBoardFilter("");
                   name="roll_no"
                   value={form.roll_no}
                   onChange={handleInputChange}
-                  placeholder="Enter roll number (any format)"
+                  readOnly={form.batch === "Regular Batch" && !editingRollNo}
+                  placeholder={form.batch === "Regular Batch" && !editingRollNo ? "Select academic year to generate" : "Enter roll number"}
                   maxLength={50}
                   autoComplete="off"
                   aria-invalid={rollNoCheck.exists}
-                  className={`w-full border rounded-lg px-4 py-3 outline-none focus:ring-2 focus:ring-blue-400 ${rollNoCheck.exists ? "border-red-500" : ""}`}
+                  className={`w-full border rounded-lg px-4 py-3 outline-none focus:ring-2 focus:ring-blue-400 ${form.batch === "Regular Batch" && !editingRollNo ? "bg-gray-100 cursor-not-allowed" : ""} ${rollNoCheck.exists ? "border-red-500" : ""}`}
                 />
+                {form.batch === "Regular Batch" && !editingRollNo && (
+                  <p className="mt-1 text-xs text-gray-500">
+                    {rollNoCheck.checking ? "Generating roll number..." : rollNoCheck.message || "Generated automatically from the selected academic year."}
+                  </p>
+                )}
                 {(() => {
                   const lastStudent = students.length
                     ? [...students].sort((a, b) => {
@@ -1305,7 +1357,7 @@ setBoardFilter("");
               )}
               <div>
                 <label className="block text-sm font-medium text-gray-700 mb-1">Academic Year From</label>
-                <select name="academic_year_from" value={form.academic_year_from} onChange={(e) => setForm((prev) => ({...prev, academic_year_from: e.target.value, academic_year_to: prev.academic_year_to && Number(prev.academic_year_to) > Number(e.target.value) ? prev.academic_year_to : ""}))} className="w-full border rounded-lg px-4 py-3 bg-white">
+                <select name="academic_year_from" value={form.academic_year_from} onChange={(e) => setForm((prev) => ({...prev, academic_year_from: e.target.value, academic_year_to: e.target.value ? String(Number(e.target.value) + 1) : ""}))} className="w-full border rounded-lg px-4 py-3 bg-white">
                   <option value="">Select year</option>
                   {Array.from({length: 4}, (_, i) => new Date().getFullYear() + i).map((year) => <option key={year} value={String(year)}>{year}</option>)}
                 </select>
@@ -1314,7 +1366,7 @@ setBoardFilter("");
                 <label className="block text-sm font-medium text-gray-700 mb-1">Academic Year To</label>
                 <select name="academic_year_to" value={form.academic_year_to} onChange={handleInputChange} className="w-full border rounded-lg px-4 py-3 bg-white">
                   <option value="">Select year</option>
-                  {Array.from({length: 5}, (_, i) => new Date().getFullYear() + i).filter((year) => !form.academic_year_from || year > Number(form.academic_year_from)).map((year) => <option key={year} value={String(year)}>{year}</option>)}
+                  {form.academic_year_from ? [Number(form.academic_year_from) + 1].map((year) => <option key={year} value={String(year)}>{year}</option>) : []}
                 </select>
               </div>
               <div>
