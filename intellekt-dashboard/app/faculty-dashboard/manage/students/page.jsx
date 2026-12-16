@@ -616,7 +616,7 @@ return searchMatch && classMatch && boardMatch;
       alert(
         editingRollNo
           ? "Student updated successfully"
-          : `Student added successfully. Roll number: ${data.roll_no || form.roll_no}`
+          : "Student added successfully"
       );
 
       if (admissionEnquiryId) admissionCompletedRef.current = true;
