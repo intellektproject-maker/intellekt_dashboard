@@ -3540,16 +3540,17 @@ function parseAcademicYearRange(value) {
   return { startYear: match[1], endYear: match[2] };
 }
 
-function getRollNumberDepartmentCode() {
-  const code = String(process.env.ROLL_NUMBER_DEPT_CODE || 'IA').trim().toUpperCase();
-  if (!/^[A-Z]{2,6}$/.test(code)) throw new Error('ROLL_NUMBER_DEPT_CODE must contain 2 to 6 letters.');
+function getRollNumberDepartmentCode(requestedCode) {
+  const code = String(requestedCode || process.env.ROLL_NUMBER_DEPT_CODE || 'IA').trim().toUpperCase();
+  if (!/^[A-Z]{2,6}$/.test(code)) throw new Error('Roll number department code must contain 2 to 6 letters.');
   return code;
 }
 
-async function generateRollNumber(db, academicYear, { reserve = false } = {}) {
+async function generateRollNumber(db, academicYear, { reserve = false, departmentCode: requestedCode } = {}) {
   const { startYear } = parseAcademicYearRange(academicYear);
-  const departmentCode = getRollNumberDepartmentCode();
+  const departmentCode = getRollNumberDepartmentCode(requestedCode);
   const prefix = startYear.slice(-2) + departmentCode;
+  const sourceTable = departmentCode === 'IAT' ? 'public.test_batch_students' : 'public.students';
 
   if (reserve) {
     await db.query(
@@ -3564,7 +3565,7 @@ async function generateRollNumber(db, academicYear, { reserve = false } = {}) {
 
   const existingMax = await db.query(
     "SELECT COALESCE(MAX(NULLIF(SUBSTRING(UPPER(TRIM(roll_no)) FROM $2), '')::BIGINT), 0) AS max_sequence " +
-    "FROM public.students " +
+    "FROM " + sourceTable + " " +
     "WHERE UPPER(TRIM(roll_no)) LIKE $1 || '%' " +
     "AND SUBSTRING(UPPER(TRIM(roll_no)) FROM $2) ~ '^[0-9]+$'",
     [prefix, prefix.length + 1]
@@ -8216,15 +8217,12 @@ app.get('/test-batch/series', requireTestBatchAttendanceMarksAccess, async (req,
 
 app.get('/test-batch/students/next-roll', requireTestBatchAttendanceMarksAccess, async (req, res) => {
   try {
-    const result = await pool.query(
-      'SELECT COALESCE(MAX(CAST(SUBSTRING(roll_no FROM 4) AS INTEGER)), 0) AS max_number FROM test_batch_students WHERE roll_no ~ $1',
-      ['^IAT[0-9]+$']
-    );
-    const nextNumber = Number(result.rows[0].max_number || 0) + 1;
-    res.json({ roll_no: 'IAT' + String(nextNumber).padStart(3, '0') });
+    const academicYear = String(req.query.academicYear || '').trim();
+    const rollNo = await generateRollNumber(pool, academicYear, { departmentCode: 'IAT' });
+    res.json({ roll_no: rollNo });
   } catch (err) {
     console.error('GET /test-batch/students/next-roll error:', err);
-    res.status(500).json({ error: 'Failed to generate next Test Batch roll number' });
+    res.status(400).json({ error: err.message || 'Failed to generate next Test Batch roll number' });
   }
 });
 
@@ -8288,9 +8286,8 @@ app.post('/test-batch/students', requireTestBatchAttendanceMarksAccess, async (r
       parent_name, secondary_contact, reference
     } = req.body || {};
 
-    const cleanRollNo = String(roll_no || '').trim().toUpperCase();
-    if (!cleanRollNo) return res.status(400).json({ error:'Roll number is required; enter it manually.' });
-    if (!/^(?:IAT|(?:\d{2,4})?IA)\d{3,}$/.test(cleanRollNo)) return res.status(400).json({ error:'Use a valid Test Batch student ID such as IA001, 27IA001 or IAT014.' });
+    const academicYear = `${String(academic_year_from || '').trim()}-${String(academic_year_to || '').trim()}`;
+    if (!academic_year_from || !academic_year_to) return res.status(400).json({ error:'Academic Year From and Academic Year To are required to generate the Test Batch roll number.' });
     const physicsSeriesId = Number(physics_test_series_id || test_series_id);
     const mathematicsSeriesId = Number(mathematics_test_series_id || test_series_id);
     if (!name || !className || !physicsSeriesId || !mathematicsSeriesId || !subjects) {
@@ -8325,16 +8322,15 @@ app.post('/test-batch/students', requireTestBatchAttendanceMarksAccess, async (r
       }
     }
 
+    const rollNo = await generateRollNumber(client, academicYear, { reserve: true, departmentCode: 'IAT' });
     const duplicateRoll = await client.query(
       'SELECT 1 FROM test_batch_students WHERE UPPER(TRIM(roll_no))=UPPER(TRIM($1)) LIMIT 1',
-      [cleanRollNo]
+      [rollNo]
     );
     if (duplicateRoll.rows.length) {
       await client.query('ROLLBACK');
-      return res.status(409).json({ error:'This Test Batch roll number already exists. Please enter a different roll number.' });
+      return res.status(409).json({ error:'Generated Test Batch roll number already exists. Please retry enrolment.' });
     }
-
-    const rollNo = cleanRollNo;
     const finalPassword = password && String(password).trim()
       ? String(password).trim()
       : rollNo;
