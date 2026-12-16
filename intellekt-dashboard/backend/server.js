@@ -9301,7 +9301,8 @@ async function startServer() {
   await pool.query(`
     ALTER TABLE public.test_batch_students
       ADD CONSTRAINT chk_test_batch_roll_no
-      CHECK (roll_no ~ '^(IAT[0-9]{3,}|[0-9]{2}IAT[0-9]{3,})
+      CHECK (roll_no ~ '^(IAT[0-9]{3,}|[0-9]{2}IAT[0-9]{3,})$')
+  `);
   // Preserve previously assigned test codes, which the old form stored
   // in subject_name, while normalizing the new subject field.
   await pool.query(`
