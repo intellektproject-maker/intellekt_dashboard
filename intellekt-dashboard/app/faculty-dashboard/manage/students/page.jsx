@@ -1249,7 +1249,8 @@ setBoardFilter("");
                     {rollNoCheck.checking ? "Generating roll number..." : rollNoCheck.message || "Generated automatically from the selected academic year."}
                   </p>
                 )}
-                {(() => {
+                {(form.batch !== "Regular Batch" || editingRollNo) && (() => {
+
                   const lastStudent = students.length
                     ? [...students].sort((a, b) => {
                         const aDate = new Date(a.created_at || a.createdAt || 0).getTime();
@@ -1268,7 +1269,7 @@ setBoardFilter("");
                   ) : (
                     <p className="mt-1 text-xs text-gray-500">Enter a unique roll number in any format.</p>
                   );
-                })()}
+                })()}}
                 {rollNoCheck.exists && (
                   <p role="alert" className="mt-1 text-sm font-medium text-red-600">
                     {rollNoCheck.message || "This roll number already exists."}
