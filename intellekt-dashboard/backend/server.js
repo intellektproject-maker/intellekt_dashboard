@@ -7714,7 +7714,6 @@ async function regularMarkEntryStudents(db, parsed, subjectId) {
     "WHERE REGEXP_REPLACE(COALESCE(s.class,''), '[^0-9]', '', 'g')=$1 " +
     "AND " + markEntryBoardSql('s.board') + "=$2 " +
     "AND ss.subject_id=$3 " +
-    "AND (s.batch IS NULL OR LOWER(TRIM(s.batch))='regular batch') " +
     "ORDER BY s.roll_no ASC",
     [parsed.className, normalizeTestBatchBoard(parsed.board), Number(subjectId)]
   );
