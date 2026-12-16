@@ -9424,6 +9424,3 @@ startServer().catch((error) => {
 process.on('SIGTERM', () => {
   if (testBatchPushWorker) testBatchPushWorker.stop();
 });
-process.on('SIGTERM', () => {
-  if (testBatchPushWorker) testBatchPushWorker.stop();
-});
