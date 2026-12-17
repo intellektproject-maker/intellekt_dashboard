@@ -14,7 +14,7 @@ const subjectMap = {
 };
 
 const subjectNameMap = {
-  1: "MATHS",
+  1: "MATHEMATICS",
   2: "PHYSICS",
 };
 
@@ -28,9 +28,9 @@ function formatDate(value) {
   const date = new Date(value);
   if (Number.isNaN(date.getTime())) return String(value).slice(0, 10);
 
-  return date.toLocaleDateString("en-IN", {
+  return date.toLocaleDateString("en-GB", {
     day: "2-digit",
-    month: "short",
+    month: "2-digit",
     year: "numeric",
   });
 }
@@ -69,9 +69,9 @@ function formatDateTime(value) {
   const date = new Date(value);
   if (Number.isNaN(date.getTime())) return value;
 
-  return `${date.toLocaleDateString("en-IN", {
+  return `${date.toLocaleDateString("en-GB", {
     day: "2-digit",
-    month: "short",
+    month: "2-digit",
     year: "numeric",
   })}, ${date.toLocaleTimeString("en-IN", {
     hour: "2-digit",
