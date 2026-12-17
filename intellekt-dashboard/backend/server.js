@@ -7841,11 +7841,17 @@ app.post('/regular-mark-entry/submit', requireMarksEntryFaculty, async (req, res
       }
       recordByRoll.set(roll, String(record.marks == null ? '' : record.marks).trim().toUpperCase());
     }
-    if (recordByRoll.size !== eligibleByRoll.size ||
-        Array.from(eligibleByRoll.keys()).some((roll) => !recordByRoll.has(roll))) {
-      throw Object.assign(new Error('Marks must be entered for every eligible student'), { statusCode: 400 });
+    // A filtered mobile submission may intentionally contain only the students
+    // currently visible after search and academic-year filtering. Validate each
+    // submitted student against the eligible roster, but do not require hidden
+    // students to be included.
+    if (recordByRoll.size === 0) {
+      throw Object.assign(new Error('Marks are required for at least one eligible student'), { statusCode: 400 });
     }
 
+    const submittedStudents = students.filter((student) =>
+      recordByRoll.has(String(student.roll_no).trim().toUpperCase())
+    );
     const className = students[0].class;
     const board = students[0].board;
     if (existingTestResult.rows.length) {
@@ -7874,7 +7880,7 @@ app.post('/regular-mark-entry/submit', requireMarksEntryFaculty, async (req, res
     }
 
     const queuedGroups = new Map();
-    for (const student of students) {
+    for (const student of submittedStudents) {
       const marks = recordByRoll.get(String(student.roll_no).trim().toUpperCase());
       if (marks !== 'A') {
         const number = Number(marks);
