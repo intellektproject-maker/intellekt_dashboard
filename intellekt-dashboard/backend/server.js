@@ -3560,6 +3560,8 @@ async function generateRollNumber(db, academicYear, { reserve = false, departmen
     if (reserve && !inTransaction) {
       await client.query('BEGIN');
       transactionStarted = true;
+    }
+    if (reserve) {
       await client.query(
         "INSERT INTO public.student_roll_number_sequences (academic_year_start, department_code, last_sequence) VALUES ($1, $2, 0) ON CONFLICT (academic_year_start, department_code) DO NOTHING",
         [startYear, departmentCode]
@@ -3612,7 +3614,7 @@ async function generateRollNumber(db, academicYear, { reserve = false, departmen
 app.get('/api/enquiry/next-roll-number', async (req, res) => {
   try {
     const academicYear = String(req.query.academicYear || '').trim();
-    // Reserve the sequence atomically so consecutive form openings never preview the same roll number.
+    // Preview only. The sequence is reserved when the student is saved.
     const rollNo = await generateRollNumber(pool, academicYear);
     return res.json({ roll_no: rollNo });
   } catch (error) {
