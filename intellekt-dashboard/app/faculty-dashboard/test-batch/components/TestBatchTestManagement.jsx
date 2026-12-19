@@ -648,7 +648,7 @@ export default function TestBatchTestManagement({ initialSection = "", standalon
       "Roll No": student.roll_no || "",
       "Test Date": formatDate(student.registered_writing_date),
       "Test Slot": student.registered_slot_start && student.registered_slot_end
-        ? String(student.registered_slot_start) + " - " + String(student.registered_slot_end)
+        ? formatTime(student.registered_slot_start) + " - " + formatTime(student.registered_slot_end)
         : "",
       "Registration Status": student.registration_status || "",
     }));
@@ -784,7 +784,7 @@ export default function TestBatchTestManagement({ initialSection = "", standalon
           student.roll_no || "-",
           formatDate(student.registered_writing_date),
           student.registered_slot_start && student.registered_slot_end
-            ? String(student.registered_slot_start) + " - " + String(student.registered_slot_end)
+            ? formatTime(student.registered_slot_start) + " - " + formatTime(student.registered_slot_end)
             : "-",
           student.registration_status || "-",
         ];
