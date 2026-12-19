@@ -3546,7 +3546,7 @@ function getRollNumberDepartmentCode(requestedCode) {
   return code;
 }
 
-async function generateRollNumber(db, academicYear, { reserve = false, departmentCode: requestedCode } = {}) {
+async function generateRollNumber(db, academicYear, { reserve = false, departmentCode: requestedCode, inTransaction = false } = {}) {
   const { startYear } = parseAcademicYearRange(academicYear);
   const departmentCode = getRollNumberDepartmentCode(requestedCode);
   const prefix = startYear.slice(-2) + departmentCode;
@@ -3554,10 +3554,10 @@ async function generateRollNumber(db, academicYear, { reserve = false, departmen
 
   // A reservation must use one database connection and one transaction.
   // Otherwise PostgreSQL releases the FOR UPDATE lock between pool.query calls.
-  const client = reserve && typeof db.connect === 'function' ? await db.connect() : db;
+  const client = reserve && !inTransaction && typeof db.connect === 'function' ? await db.connect() : db;
   let transactionStarted = false;
   try {
-    if (reserve) {
+    if (reserve && !inTransaction) {
       await client.query('BEGIN');
       transactionStarted = true;
       await client.query(
@@ -3593,8 +3593,10 @@ async function generateRollNumber(db, academicYear, { reserve = false, departmen
         "UPDATE public.student_roll_number_sequences SET last_sequence=$3, updated_at=CURRENT_TIMESTAMP WHERE academic_year_start=$1 AND department_code=$2",
         [startYear, departmentCode, nextSequence]
       );
-      await client.query('COMMIT');
-      transactionStarted = false;
+      if (!inTransaction) {
+        await client.query('COMMIT');
+        transactionStarted = false;
+      }
     }
     return prefix + String(nextSequence).padStart(3, '0');
   } catch (error) {
@@ -3611,7 +3613,7 @@ app.get('/api/enquiry/next-roll-number', async (req, res) => {
   try {
     const academicYear = String(req.query.academicYear || '').trim();
     // Reserve the sequence atomically so consecutive form openings never preview the same roll number.
-    const rollNo = await generateRollNumber(pool, academicYear, { reserve: true });
+    const rollNo = await generateRollNumber(pool, academicYear);
     return res.json({ roll_no: rollNo });
   } catch (error) {
     return res.status(400).json({ error: error.message || 'Unable to generate roll number' });
@@ -3750,6 +3752,19 @@ app.post('/students', async (req, res) => {
 
 		await client.query('BEGIN');
 
+        let finalRollNo = cleanRollNo;
+        if ((batch || 'Regular Batch') === 'Regular Batch') {
+          if (!academic_year_from || !academic_year_to) {
+            await client.query('ROLLBACK');
+            return res.status(400).json({ error: 'Academic year is required to generate a Regular Batch roll number.' });
+          }
+          finalRollNo = await generateRollNumber(
+            client,
+            `${String(academic_year_from).trim()}-${String(academic_year_to).trim()}`,
+            { reserve: true, inTransaction: true }
+          );
+        }
+
 		if (enquiry_id) {
 			const admissionLock = await client.query(
 				`SELECT id FROM enquiries
@@ -3765,15 +3780,16 @@ app.post('/students', async (req, res) => {
 
 		const duplicateRoll = await client.query(
 			'SELECT 1 FROM students WHERE UPPER(TRIM(roll_no)) = UPPER(TRIM($1)) LIMIT 1',
-			[cleanRollNo]
+			[finalRollNo]
 		);
 		if (duplicateRoll.rows.length > 0) {
 			await client.query('ROLLBACK');
 			return res.status(409).json({ error: 'This roll number already exists. Please enter a different roll number.' });
 		}
 
-		const newRoll = cleanRollNo;
-		const finalPassword = password && String(password).trim() !== '' ? String(password).trim() : newRoll;
+		const newRoll = finalRollNo;
+        const suppliedPassword = String(password || '').trim();
+        const finalPassword = !suppliedPassword || suppliedPassword === cleanRollNo ? newRoll : suppliedPassword;
 
 		await client.query(
 			`
