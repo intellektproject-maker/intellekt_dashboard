@@ -3593,7 +3593,8 @@ async function generateRollNumber(db, academicYear, { reserve = false, departmen
 app.get('/api/enquiry/next-roll-number', async (req, res) => {
   try {
     const academicYear = String(req.query.academicYear || '').trim();
-    const rollNo = await generateRollNumber(pool, academicYear);
+    // Reserve the sequence atomically so consecutive form openings never preview the same roll number.
+    const rollNo = await generateRollNumber(pool, academicYear, { reserve: true });
     return res.json({ roll_no: rollNo });
   } catch (error) {
     return res.status(400).json({ error: error.message || 'Unable to generate roll number' });
