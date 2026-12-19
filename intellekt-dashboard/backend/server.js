@@ -3585,7 +3585,12 @@ async function generateRollNumber(db, academicYear, { reserve = false, departmen
     );
     const lastIssued = Number(stored.rows[0]?.last_sequence || 0);
     const highestExisting = Number(existingMax.rows[0]?.max_sequence || 0);
-    const nextSequence = Math.max(lastIssued, highestExisting) + 1;
+    // Regular Batch sequence is based only on successfully saved students.
+    // Older preview reservations must not create gaps in IA roll numbers.
+    // Test Batch (IAT) keeps its existing stored-sequence behaviour.
+    const nextSequence = departmentCode === 'IA'
+      ? highestExisting + 1
+      : Math.max(lastIssued, highestExisting) + 1;
 
     if (!Number.isSafeInteger(nextSequence) || nextSequence < 1) {
       throw new Error('Unable to generate a valid roll number sequence.');
