@@ -44,10 +44,25 @@ function Card({ children, className = "" }) {
 
 function formatDate(value) {
   if (!value) return "-";
+  const raw = String(value).slice(0, 10);
+  const parts = raw.split("-");
+  if (parts.length === 3 && parts.every((part) => /^\\d+$/.test(part))) {
+    return parts[2] + "/" + parts[1] + "/" + parts[0];
+  }
   const date = new Date(value);
   return Number.isNaN(date.getTime())
     ? String(value)
     : date.toLocaleDateString("en-IN");
+}
+
+function formatTime(value) {
+  if (!value) return "-";
+  const raw = String(value).trim();
+  const match = raw.match(/^(\\d{1,2}):(\\d{2})/);
+  if (!match) return raw;
+  const hour24 = Number(match[1]);
+  const hour12 = hour24 % 12 || 12;
+  return hour12 + ":" + match[2] + (hour24 >= 12 ? " PM" : " AM");
 }
 
 function normalizeStudent(row) {
@@ -2847,8 +2862,8 @@ export default function TestBatchTestManagement({ initialSection = "", standalon
                         {formatDate(student.registered_writing_date)}
                       </td>
                       <td className="p-3">
-                        {student.registered_slot_start || "-"} –{" "}
-                        {student.registered_slot_end || "-"}
+                        {formatTime(student.registered_slot_start)} –{" "}
+                        {formatTime(student.registered_slot_end)}
                       </td>
                       <td className="p-3">{student.registration_status}</td>
                     </tr>
