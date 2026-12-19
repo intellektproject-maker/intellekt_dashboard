@@ -3578,10 +3578,19 @@ async function generateRollNumber(db, academicYear, { reserve = false, departmen
     );
     const highestExisting = existingRows.rows.reduce((highest, row) => {
       const match = String(row.roll_no || '').trim().toUpperCase().match(
-        new RegExp('^' + prefix + '([0-9]+)
-    // Regular Batch sequence is based only on successfully saved students.
-    // Older preview reservations must not create gaps in IA roll numbers.
-    // Test Batch (IAT) keeps its existing stored-sequence behaviour.
+        new RegExp('^' + prefix + '([0-9]+)$')
+      );
+      if (!match) return highest;
+      const sequence = Number(match[1]);
+      return Number.isSafeInteger(sequence) ? Math.max(highest, sequence) : highest;
+    }, 0);
+    const stored = await client.query(
+      "SELECT last_sequence FROM public.student_roll_number_sequences WHERE academic_year_start=$1 AND department_code=$2",
+      [startYear, departmentCode]
+    );
+    const lastIssued = Number(stored.rows[0]?.last_sequence || 0);
+    // Regular Batch uses successfully saved student records only.
+    // Test Batch retains its existing stored-sequence behaviour.
     const nextSequence = departmentCode === 'IA'
       ? highestExisting + 1
       : Math.max(lastIssued, highestExisting) + 1;
