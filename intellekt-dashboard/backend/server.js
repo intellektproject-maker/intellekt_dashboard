@@ -3735,7 +3735,7 @@ app.post('/students', async (req, res) => {
 		if (enquiry_id) {
 			const admissionLock = await client.query(
 				`SELECT id FROM enquiries
-				 WHERE id=$1 AND status IN ('Pending','Admission In Progress') AND admission_token=$2
+				 WHERE id=$1 AND status IN ('Pending','Rejected','Admission In Progress') AND admission_token=$2
 				 FOR UPDATE`,
 				[enquiry_id, String(admission_token || '')]
 			);
@@ -3846,7 +3846,7 @@ app.post('/students', async (req, res) => {
 			const admitted = await client.query(
 				`UPDATE enquiries
 				 SET status='Admitted', admission_token=NULL, admission_started_at=NULL
-				 WHERE id=$1 AND status IN ('Pending','Admission In Progress') AND admission_token=$2
+				 WHERE id=$1 AND status IN ('Pending','Rejected','Admission In Progress') AND admission_token=$2
 				 RETURNING id`,
 				[enquiry_id, String(admission_token || '')]
 			);
@@ -4916,7 +4916,7 @@ app.post('/enquiries/:id/admission/start', async (req, res) => {
   try {
     const result = await pool.query(
       `UPDATE enquiries
-       SET status='Pending', admission_token=$2, admission_started_at=CURRENT_TIMESTAMP
+       SET admission_token=$2, admission_started_at=CURRENT_TIMESTAMP
        WHERE id=$1
          AND (
            status IS NULL
@@ -4960,8 +4960,8 @@ app.post('/enquiries/:id/admission/cancel', async (req, res) => {
   try {
     const result = await pool.query(
       `UPDATE enquiries
-       SET status='Pending', admission_token=NULL, admission_started_at=NULL
-       WHERE id=$1 AND status IN ('Pending','Admission In Progress')
+       SET admission_token=NULL, admission_started_at=NULL
+       WHERE id=$1 AND status IN ('Pending','Rejected','Admission In Progress')
          AND admission_token=$2
        RETURNING id`,
       [id, token]
@@ -5195,7 +5195,7 @@ app.get('/enquiries', async (req, res) => {
 		// Release abandoned token locks if the browser exit request could not reach the server.
 		await pool.query(`
 			UPDATE enquiries
-			SET status='Pending',
+			SET status=CASE WHEN status='Admission In Progress' THEN 'Pending' ELSE status END,
 				admission_token=NULL,
 				admission_started_at=NULL
 			WHERE (status='Admission In Progress' OR admission_token IS NOT NULL)
@@ -8317,7 +8317,7 @@ app.post('/test-batch/students', requireTestBatchAttendanceMarksAccess, async (r
     if (enquiry_id) {
       const admissionLock = await client.query(
         `SELECT id FROM enquiries
-         WHERE id=$1 AND status IN ('Pending','Admission In Progress') AND admission_token=$2
+         WHERE id=$1 AND status IN ('Pending','Rejected','Admission In Progress') AND admission_token=$2
          FOR UPDATE`,
         [enquiry_id, String(admission_token || '')]
       );
@@ -8386,7 +8386,7 @@ app.post('/test-batch/students', requireTestBatchAttendanceMarksAccess, async (r
       const admitted = await client.query(
         `UPDATE enquiries
          SET status='Admitted', admission_token=NULL, admission_started_at=NULL, comment=NULL, reason=NULL
-         WHERE id=$1 AND status IN ('Pending','Admission In Progress') AND admission_token=$2
+         WHERE id=$1 AND status IN ('Pending','Rejected','Admission In Progress') AND admission_token=$2
          RETURNING id`,
         [enquiry_id, String(admission_token || '')]
       );
