@@ -46,7 +46,7 @@ function formatDate(value) {
   if (!value) return "-";
   const raw = String(value).slice(0, 10);
   const parts = raw.split("-");
-  if (parts.length === 3 && parts.every((part) => /^\\d+$/.test(part))) {
+  if (parts.length === 3 && parts.every((part) => /^\d+$/.test(part))) {
     return parts[2] + "/" + parts[1] + "/" + parts[0];
   }
   const date = new Date(value);
@@ -58,7 +58,7 @@ function formatDate(value) {
 function formatTime(value) {
   if (!value) return "-";
   const raw = String(value).trim();
-  const match = raw.match(/^(\\d{1,2}):(\\d{2})/);
+  const match = raw.match(/^(\d{1,2}):(\d{2})/);
   if (!match) return raw;
   const hour24 = Number(match[1]);
   const hour12 = hour24 % 12 || 12;
