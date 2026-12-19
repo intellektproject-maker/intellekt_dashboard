@@ -3552,42 +3552,59 @@ async function generateRollNumber(db, academicYear, { reserve = false, departmen
   const prefix = startYear.slice(-2) + departmentCode;
   const sourceTable = departmentCode === 'IAT' ? 'public.test_batch_students' : 'public.students';
 
-  if (reserve) {
-    await db.query(
-      "INSERT INTO public.student_roll_number_sequences (academic_year_start, department_code, last_sequence) VALUES ($1, $2, 0) ON CONFLICT (academic_year_start, department_code) DO NOTHING",
+  // A reservation must use one database connection and one transaction.
+  // Otherwise PostgreSQL releases the FOR UPDATE lock between pool.query calls.
+  const client = reserve && typeof db.connect === 'function' ? await db.connect() : db;
+  let transactionStarted = false;
+  try {
+    if (reserve) {
+      await client.query('BEGIN');
+      transactionStarted = true;
+      await client.query(
+        "INSERT INTO public.student_roll_number_sequences (academic_year_start, department_code, last_sequence) VALUES ($1, $2, 0) ON CONFLICT (academic_year_start, department_code) DO NOTHING",
+        [startYear, departmentCode]
+      );
+      await client.query(
+        "SELECT last_sequence FROM public.student_roll_number_sequences WHERE academic_year_start=$1 AND department_code=$2 FOR UPDATE",
+        [startYear, departmentCode]
+      );
+    }
+
+    const existingMax = await client.query(
+      "SELECT COALESCE(MAX(NULLIF(SUBSTRING(UPPER(TRIM(roll_no)) FROM $2), '')::BIGINT), 0) AS max_sequence " +
+      "FROM " + sourceTable + " " +
+      "WHERE UPPER(TRIM(roll_no)) LIKE $1 || '%' " +
+      "AND SUBSTRING(UPPER(TRIM(roll_no)) FROM $2) ~ '^[0-9]+$'",
+      [prefix, prefix.length + 1]
+    );
+    const stored = await client.query(
+      "SELECT last_sequence FROM public.student_roll_number_sequences WHERE academic_year_start=$1 AND department_code=$2",
       [startYear, departmentCode]
     );
-    await db.query(
-      "SELECT last_sequence FROM public.student_roll_number_sequences WHERE academic_year_start=$1 AND department_code=$2 FOR UPDATE",
-      [startYear, departmentCode]
-    );
-  }
+    const lastIssued = Number(stored.rows[0]?.last_sequence || 0);
+    const highestExisting = Number(existingMax.rows[0]?.max_sequence || 0);
+    const nextSequence = Math.max(lastIssued, highestExisting) + 1;
 
-  const existingMax = await db.query(
-    "SELECT COALESCE(MAX(NULLIF(SUBSTRING(UPPER(TRIM(roll_no)) FROM $2), '')::BIGINT), 0) AS max_sequence " +
-    "FROM " + sourceTable + " " +
-    "WHERE UPPER(TRIM(roll_no)) LIKE $1 || '%' " +
-    "AND SUBSTRING(UPPER(TRIM(roll_no)) FROM $2) ~ '^[0-9]+$'",
-    [prefix, prefix.length + 1]
-  );
-  const stored = await db.query(
-    "SELECT last_sequence FROM public.student_roll_number_sequences WHERE academic_year_start=$1 AND department_code=$2",
-    [startYear, departmentCode]
-  );
-  const lastIssued = Number(stored.rows[0]?.last_sequence || 0);
-  const highestExisting = Number(existingMax.rows[0]?.max_sequence || 0);
-  const nextSequence = Math.max(lastIssued, highestExisting) + 1;
-
-  if (!Number.isSafeInteger(nextSequence) || nextSequence < 1) {
-    throw new Error('Unable to generate a valid roll number sequence.');
+    if (!Number.isSafeInteger(nextSequence) || nextSequence < 1) {
+      throw new Error('Unable to generate a valid roll number sequence.');
+    }
+    if (reserve) {
+      await client.query(
+        "UPDATE public.student_roll_number_sequences SET last_sequence=$3, updated_at=CURRENT_TIMESTAMP WHERE academic_year_start=$1 AND department_code=$2",
+        [startYear, departmentCode, nextSequence]
+      );
+      await client.query('COMMIT');
+      transactionStarted = false;
+    }
+    return prefix + String(nextSequence).padStart(3, '0');
+  } catch (error) {
+    if (transactionStarted) {
+      try { await client.query('ROLLBACK'); } catch (_) {}
+    }
+    throw error;
+  } finally {
+    if (client !== db && typeof client.release === 'function') client.release();
   }
-  if (reserve) {
-    await db.query(
-      "UPDATE public.student_roll_number_sequences SET last_sequence=$3, updated_at=CURRENT_TIMESTAMP WHERE academic_year_start=$1 AND department_code=$2",
-      [startYear, departmentCode, nextSequence]
-    );
-  }
-  return prefix + String(nextSequence).padStart(3, '0');
 }
 
 app.get('/api/enquiry/next-roll-number', async (req, res) => {
