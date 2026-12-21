@@ -44,10 +44,25 @@ function Card({ children, className = "" }) {
 
 function formatDate(value) {
   if (!value) return "-";
+  const raw = String(value).slice(0, 10);
+  const parts = raw.split("-");
+  if (parts.length === 3 && parts.every((part) => /^\d+$/.test(part))) {
+    return parts[2] + "/" + parts[1] + "/" + parts[0];
+  }
   const date = new Date(value);
   return Number.isNaN(date.getTime())
     ? String(value)
     : date.toLocaleDateString("en-IN");
+}
+
+function formatTime(value) {
+  if (!value) return "-";
+  const raw = String(value).trim();
+  const match = raw.match(/^(\d{1,2}):(\d{2})/);
+  if (!match) return raw;
+  const hour24 = Number(match[1]);
+  const hour12 = hour24 % 12 || 12;
+  return hour12 + ":" + match[2] + (hour24 >= 12 ? " PM" : " AM");
 }
 
 function normalizeStudent(row) {
@@ -144,6 +159,8 @@ export default function TestBatchTestManagement({ initialSection = "", standalon
   const [markSubjectFilter, setMarkSubjectFilter] = useState("");
   const [markBoardFilter, setMarkBoardFilter] = useState("");
   const [markClassFilter, setMarkClassFilter] = useState("");
+  const [markBoardOptions, setMarkBoardOptions] = useState([]);
+  const [markClassOptions, setMarkClassOptions] = useState([]);
   const [markTest, setMarkTest] = useState(null);
   const [students, setStudents] = useState([]);
   const [originalStudents, setOriginalStudents] = useState([]);
@@ -306,6 +323,18 @@ export default function TestBatchTestManagement({ initialSection = "", standalon
     }
   }
 
+  async function loadMarkEntryOptions() {
+    try {
+      const data = await api("/test-batch/mark-entry/options?adminId=" + encodeURIComponent(adminId));
+      setMarkBoardOptions(Array.isArray(data.boards) ? data.boards : []);
+      setMarkClassOptions(Array.isArray(data.classes) ? data.classes : []);
+    } catch (err) {
+      setMarkBoardOptions([]);
+      setMarkClassOptions([]);
+      setError(err.message || "Could not load class and board options from the database.");
+    }
+  }
+
   function resetScheduleForm() {
     setScheduleForm({
       test_code: "",
@@ -364,6 +393,10 @@ export default function TestBatchTestManagement({ initialSection = "", standalon
         test_code: test.test_code || "",
         test_series_id: String(test.test_series_id || ""),
         subject_name: test.subject_name || "",
+        test_date: dateOnly(test.test_date),
+        writing_date: dateOnly(test.writing_date),
+        slot_start: String(test.slot_start || "").slice(0, 5),
+        slot_end: String(test.slot_end || "").slice(0, 5),
         duration_minutes: test.duration_minutes || "",
         total_marks: test.total_marks || "",
         portion: test.portion || "",
@@ -414,6 +447,10 @@ export default function TestBatchTestManagement({ initialSection = "", standalon
         test_code: form.test_code.trim().toUpperCase(),
         test_series_id: Number(form.test_series_id),
         subject_name: form.subject_name.trim(),
+        test_date: form.test_date || null,
+        writing_date: form.writing_date || null,
+        slot_start: form.slot_start || null,
+        slot_end: form.slot_end || null,
         duration_minutes: Number(form.duration_minutes),
         total_marks: Number(form.total_marks),
         portion: form.portion.trim(),
@@ -611,7 +648,7 @@ export default function TestBatchTestManagement({ initialSection = "", standalon
       "Roll No": student.roll_no || "",
       "Test Date": formatDate(student.registered_writing_date),
       "Test Slot": student.registered_slot_start && student.registered_slot_end
-        ? String(student.registered_slot_start) + " - " + String(student.registered_slot_end)
+        ? formatTime(student.registered_slot_start) + " - " + formatTime(student.registered_slot_end)
         : "",
       "Registration Status": student.registration_status || "",
     }));
@@ -747,7 +784,7 @@ export default function TestBatchTestManagement({ initialSection = "", standalon
           student.roll_no || "-",
           formatDate(student.registered_writing_date),
           student.registered_slot_start && student.registered_slot_end
-            ? String(student.registered_slot_start) + " - " + String(student.registered_slot_end)
+            ? formatTime(student.registered_slot_start) + " - " + formatTime(student.registered_slot_end)
             : "-",
           student.registration_status || "-",
         ];
@@ -828,6 +865,7 @@ export default function TestBatchTestManagement({ initialSection = "", standalon
     loadEligibleTests();
     loadTestSeries();
     loadAdmissionStudents();
+    loadMarkEntryOptions();
   }, [adminId, authorized, search]);
 
   useEffect(() => {
@@ -1254,12 +1292,20 @@ export default function TestBatchTestManagement({ initialSection = "", standalon
     if (!markTest || markTest.marks_entry_status === "Finalized") return;
 
     if (!selectedWritingDate) { setError("Select a writing date before saving marks."); return; }
-    const recordsToSave = visibleMarkStudents.filter(
-      (student) => String(student.marks_obtained || "").trim()
-    );
+    const originalByRoll = new Map(originalStudents.map((student) => [String(student.roll_no).trim().toUpperCase(), student]));
+    const recordsToSave = visibleMarkStudents.filter((student) => {
+      const currentMarks = String(student.marks_obtained ?? "").trim().toUpperCase();
+      if (!currentMarks) return false;
+      const original = originalByRoll.get(String(student.roll_no).trim().toUpperCase());
+      if (!original) return true;
+      const previousMarks = String(original.marks_obtained ?? "").trim().toUpperCase();
+      const currentRemarks = String(student.remarks ?? "").trim();
+      const previousRemarks = String(original.remarks ?? "").trim();
+      return currentMarks !== previousMarks || currentRemarks !== previousRemarks;
+    });
 
     if (recordsToSave.length === 0) {
-      setError("Enter marks for at least one student who has completed the test on this date.");
+      setError("Enter or change marks for at least one student before submitting.");
       return;
     }
 
@@ -1271,7 +1317,7 @@ export default function TestBatchTestManagement({ initialSection = "", standalon
       await api(
         "/test-batch/tests/" +
           encodeURIComponent(markTest.test_code) +
-          "/marks",
+          "/marks/submit",
         {
           method: "POST",
           body: JSON.stringify({
@@ -1289,7 +1335,7 @@ export default function TestBatchTestManagement({ initialSection = "", standalon
       await loadMarkEntry(markTest.test_code);
       await loadTests();
       await loadEligibleTests();
-      setMessage("Saved marks for " + recordsToSave.length + " student(s) on " + selectedWritingDate + ". You can enter the remaining marks later.");
+      setMessage("Submitted marks for " + recordsToSave.length + " student(s) on " + selectedWritingDate + ". You can submit the remaining students later.");
     } catch (err) {
       setError(err.message);
     } finally {
@@ -1516,27 +1562,9 @@ export default function TestBatchTestManagement({ initialSection = "", standalon
     );
   }, [eligibleTests, markSeriesFilter]);
 
-  const markClassOptions = useMemo(() => {
-    // Classes come from the Test Batch admission records, not from a
-    // hard-coded list. Filter those admission records by the selected board.
-    const selectedBoardName =
-      boardOptions.find((b) => b.code === markBoardFilter)?.name || "";
-
-    const classes = admissionStudents
-      .filter((student) => {
-        if (!selectedBoardName) return true;
-        return String(student.board || "").trim().toLowerCase() ===
-          selectedBoardName.trim().toLowerCase();
-      })
-      .map((student) => String(student.class || "").trim())
-      .filter(Boolean);
-
-    return [...new Set(classes)].sort((a, b) => Number(a) - Number(b));
-  }, [admissionStudents, markBoardFilter]);
-
   const filteredMarkTests = useMemo(() => {
     const selectedBoardName =
-      boardOptions.find((b) => b.code === markBoardFilter)?.name || "";
+      markBoardOptions.find((b) => b.code === markBoardFilter)?.name || "";
 
     return markTestsBySeries.filter((test) => {
       const parsed = getCodeDetails(test);
@@ -1556,6 +1584,7 @@ export default function TestBatchTestManagement({ initialSection = "", standalon
     });
   }, [
     markTestsBySeries,
+    markBoardOptions,
     markBoardFilter,
     markClassFilter,
     markSubjectFilter,
@@ -1873,6 +1902,46 @@ export default function TestBatchTestManagement({ initialSection = "", standalon
               </label>
 
               <label className="text-sm text-gray-600">
+                Test Date
+                <input
+                  type="date"
+                  value={scheduleForm.test_date}
+                  onChange={(e) => updateSchedule("test_date", e.target.value)}
+                  className="block w-full border rounded-lg px-4 py-3 mt-1"
+                />
+              </label>
+
+              <label className="text-sm text-gray-600">
+                Writing Date
+                <input
+                  type="date"
+                  value={scheduleForm.writing_date}
+                  onChange={(e) => updateSchedule("writing_date", e.target.value)}
+                  className="block w-full border rounded-lg px-4 py-3 mt-1"
+                />
+              </label>
+
+              <label className="text-sm text-gray-600">
+                Slot Start
+                <input
+                  type="time"
+                  value={scheduleForm.slot_start}
+                  onChange={(e) => updateSchedule("slot_start", e.target.value)}
+                  className="block w-full border rounded-lg px-4 py-3 mt-1"
+                />
+              </label>
+
+              <label className="text-sm text-gray-600">
+                Slot End
+                <input
+                  type="time"
+                  value={scheduleForm.slot_end}
+                  onChange={(e) => updateSchedule("slot_end", e.target.value)}
+                  className="block w-full border rounded-lg px-4 py-3 mt-1"
+                />
+              </label>
+
+              <label className="text-sm text-gray-600">
                 Apply for Test – Open Date
                 <input
                   type="date"
@@ -2002,7 +2071,7 @@ export default function TestBatchTestManagement({ initialSection = "", standalon
                   }}
                 >
                   <option value="">All Boards</option>
-                  {boardOptions.map((board) => (
+                  {markBoardOptions.map((board) => (
                     <option key={board.code} value={board.code}>{board.name}</option>
                   ))}
                 </select>
@@ -2097,7 +2166,7 @@ export default function TestBatchTestManagement({ initialSection = "", standalon
                       );
 
                       const selectedBoardName =
-                        boardOptions.find((b) => b.code === markBoardFilter)?.name || "";
+                        markBoardOptions.find((b) => b.code === markBoardFilter)?.name || "";
 
                       const filteredStudents = (data.students || []).filter((student) => {
                         const boardMatches =
@@ -2391,7 +2460,7 @@ export default function TestBatchTestManagement({ initialSection = "", standalon
                     >
                       {saving
                         ? "Saving..."
-                        : "Save / Finalize Marks"}
+                        : "Submit Entered Marks"}
                     </button>
 
                     {markTest.marks_entry_status === "Finalized" && (
@@ -2793,8 +2862,8 @@ export default function TestBatchTestManagement({ initialSection = "", standalon
                         {formatDate(student.registered_writing_date)}
                       </td>
                       <td className="p-3">
-                        {student.registered_slot_start || "-"} –{" "}
-                        {student.registered_slot_end || "-"}
+                        {formatTime(student.registered_slot_start)} –{" "}
+                        {formatTime(student.registered_slot_end)}
                       </td>
                       <td className="p-3">{student.registration_status}</td>
                     </tr>

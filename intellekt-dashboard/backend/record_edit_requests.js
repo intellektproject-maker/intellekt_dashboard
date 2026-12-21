@@ -58,13 +58,13 @@ function registerRecordEditRoutes(app, pool) {
     const requester = cleanId(facultyId);
     const type = String(recordType || '').trim().toLowerCase();
     const roll = String(roll_no || '').trim();
-    const requested = String(requested_value ?? '').trim();
+    const requested = String(requested_value ?? 'EDIT_PERMISSION').trim() || 'EDIT_PERMISSION';
 
     if (!requester || isAdmin(requester)) {
       return res.status(403).json({ error: 'A valid faculty account is required.' });
     }
     if (!['marks', 'attendance'].includes(type) || !roll) {
-      return res.status(400).json({ error: 'recordType, roll_no and requested_value are required.' });
+      return res.status(400).json({ error: 'recordType and roll_no are required.' });
     }
 
     try {
@@ -87,17 +87,17 @@ function registerRecordEditRoutes(app, pool) {
         if (!test_code) return res.status(400).json({ error: 'test_code is required for marks edits.' });
         testCodeValue = String(test_code).trim();
         if (roll === '*') {
-          const countResult = await pool.query('SELECT COUNT(*)::int AS count FROM marks WHERE UPPER(TRIM(test_code)) = UPPER(TRIM($1))', [test_code]);
-          if (!countResult.rows[0]?.count) return res.status(404).json({ error: 'No marks records found for this test code.' });
+          const countResult = await pool.query('SELECT roll_no,marks_obtained,total_marks FROM marks WHERE UPPER(TRIM(test_code)) = UPPER(TRIM($1)) ORDER BY roll_no', [test_code]);
+          if (!countResult.rows.length) return res.status(404).json({ error: 'No marks records found for this test code.' });
           studentResult = { rows: [{ name: 'All students' }] };
-          originalValue = 'Multiple records';
+          originalValue = JSON.stringify(countResult.rows.map(row => ({roll_no:row.roll_no,marks_obtained:String(row.marks_obtained),total_marks:Number(row.total_marks)})));
         } else {
           studentResult = await pool.query('SELECT s.name, m.marks_obtained AS original_value FROM students s JOIN marks m ON UPPER(TRIM(m.roll_no)) = UPPER(TRIM(s.roll_no)) WHERE UPPER(TRIM(s.roll_no)) = UPPER(TRIM($1)) AND UPPER(TRIM(m.test_code)) = UPPER(TRIM($2)) LIMIT 1', [roll, test_code]);
           if (!studentResult.rows.length) return res.status(404).json({ error: 'Marks record not found.' });
           originalValue = String(studentResult.rows[0].original_value);
           const totalResult = await pool.query('SELECT total_marks FROM marks WHERE UPPER(TRIM(roll_no)) = UPPER(TRIM($1)) AND UPPER(TRIM(test_code)) = UPPER(TRIM($2))', [roll, test_code]);
           const total = Number(totalResult.rows[0]?.total_marks);
-          if (requested.toUpperCase() !== 'A') {
+          if (!['A', 'EDIT_PERMISSION'].includes(requested.toUpperCase())) {
             const n = Number(requested);
             if (!Number.isFinite(n) || n < 0 || (Number.isFinite(total) && n > total)) return res.status(400).json({ error: 'Requested marks must be between 0 and the total marks, or A for absent.' });
           }
@@ -105,21 +105,22 @@ function registerRecordEditRoutes(app, pool) {
       } else {
         const date = String(attendance_date || '').trim();
         const subject = Number(subject_id);
-        if (!date || !Number.isInteger(subject) || subject <= 0 || (roll === '*' ? (requested !== 'BULK_EDIT' || !String(class_name || '').trim() || !String(board || '').trim()) : !['Present', 'Absent'].includes(requested))) {
+        if (!date || !Number.isInteger(subject) || subject <= 0 || (roll === '*' ? (requested !== 'BULK_EDIT' || !String(class_name || '').trim() || !String(board || '').trim()) : (requested !== 'EDIT_PERMISSION' && !['Present', 'Absent'].includes(requested)))) {
           return res.status(400).json({ error: 'A valid attendance_date, subject_id and Present/Absent value are required.' });
         }
         if (roll === '*') {
           const countResult = await pool.query(
-            `SELECT COUNT(*)::int AS count FROM attendance a
+            `SELECT a.roll_no,a.status,s.name FROM attendance a
              JOIN students s ON UPPER(TRIM(s.roll_no)) = UPPER(TRIM(a.roll_no))
              WHERE a.subject_id = $1 AND a.attendance_date = $2
                AND UPPER(TRIM(s.class)) = UPPER(TRIM($3))
-               AND UPPER(TRIM(s.board)) = UPPER(TRIM($4))`,
+               AND UPPER(TRIM(s.board)) = UPPER(TRIM($4))
+             ORDER BY a.roll_no`,
             [subject, date, String(class_name).trim(), String(board).trim()]
           );
-          if (!countResult.rows[0]?.count) return res.status(404).json({ error: 'No attendance records found for the selected subject and date.' });
+          if (!countResult.rows.length) return res.status(404).json({ error: 'No attendance records found for the selected subject and date.' });
           studentResult = { rows: [{ name: 'All students' }] };
-          originalValue = 'Multiple records';
+          originalValue = JSON.stringify(countResult.rows.map(row => ({roll_no:row.roll_no,status:String(row.status)})));
         } else {
           studentResult = await pool.query(
             `SELECT s.name, a.status AS original_value
@@ -159,7 +160,7 @@ function registerRecordEditRoutes(app, pool) {
          RETURNING *`,
         [type, roll, studentResult.rows[0].name, testCodeValue, subjectIdValue,
           attendanceDateValue, studentResult.rows[0].class_name || null, studentResult.rows[0].board || null,
-          originalValue, 'Edit permission requested', requester, facultyResult.rows[0].name]
+          originalValue, (type === 'marks' && roll === '*' && requested.toUpperCase() === 'BULK_EDIT' ? 'BULK_EDIT' : 'Edit permission requested'), requester, facultyResult.rows[0].name]
       );
 
       const message = roll === '*' ? (type === 'marks' ? `${facultyResult.rows[0].name} requested overall marks edit access for test code ${testCodeValue}.` : `${facultyResult.rows[0].name} requested overall attendance edit access for subject ${subjectIdValue} on ${attendanceDateValue}.`) : `${facultyResult.rows[0].name} requested edit access for ${studentResult.rows[0].name}'s ${type} record.`;
@@ -289,6 +290,85 @@ function registerRecordEditRoutes(app, pool) {
     }
   });
 
+  app.post('/record-edit-requests/:id/apply-bulk', async (req, res) => {
+    const facultyId = cleanId(req.body?.facultyId);
+    const records = Array.isArray(req.body?.records) ? req.body.records : [];
+    if (!facultyId || isAdmin(facultyId)) return res.status(403).json({ error: 'A valid faculty account is required.' });
+    if (!records.length || records.length > 500) return res.status(400).json({ error: 'Provide between 1 and 500 attendance changes.' });
+    try {
+      await ensureSchema();
+      const client = await pool.connect();
+      try {
+        await client.query('BEGIN');
+        const requestResult = await client.query(
+          `SELECT * FROM record_edit_requests
+           WHERE id = $1 AND requested_by = $2 AND status = 'Approved'
+           FOR UPDATE`,
+          [req.params.id, facultyId]
+        );
+        if (!requestResult.rows.length) {
+          await client.query('ROLLBACK');
+          return res.status(403).json({ error: 'No approved overall edit permission exists.' });
+        }
+        const request = requestResult.rows[0];
+        if (request.record_type !== 'attendance' || request.roll_no !== '*') {
+          await client.query('ROLLBACK');
+          return res.status(400).json({ error: 'Bulk apply is available only for an approved overall attendance request.' });
+        }
+        let snapshot;
+        try { snapshot = JSON.parse(request.original_value || '[]'); } catch { snapshot = null; }
+        if (!Array.isArray(snapshot)) {
+          await client.query('ROLLBACK');
+          return res.status(409).json({ error: 'The approved attendance snapshot is invalid. Submit a new request.' });
+        }
+        const seen = new Set();
+        for (const record of records) {
+          const targetRoll = String(record?.roll_no || '').trim().toUpperCase();
+          const value = String(record?.newValue ?? '').trim();
+          const original = snapshot.find(row => String(row.roll_no || '').trim().toUpperCase() === targetRoll);
+          if (!targetRoll || seen.has(targetRoll) || !original || !['Present', 'Absent'].includes(value)) {
+            await client.query('ROLLBACK');
+            return res.status(400).json({ error: 'Each record must contain a unique roll_no from the approved snapshot and a valid attendance status.' });
+          }
+          seen.add(targetRoll);
+          const updated = await client.query(
+            `UPDATE attendance SET status = $1, edited_by = $2, edited_at = CURRENT_TIMESTAMP
+             WHERE UPPER(TRIM(roll_no)) = UPPER(TRIM($3))
+               AND subject_id = $4 AND attendance_date = $5
+               AND UPPER(TRIM(status)) = UPPER(TRIM($8))
+               AND EXISTS (
+                 SELECT 1 FROM students s
+                 WHERE UPPER(TRIM(s.roll_no)) = UPPER(TRIM(attendance.roll_no))
+                   AND UPPER(TRIM(s.class)) = UPPER(TRIM($6))
+                   AND UPPER(TRIM(s.board)) = UPPER(TRIM($7))
+               )
+             RETURNING roll_no`,
+            [value, facultyId, targetRoll, request.subject_id, request.attendance_date, request.class_name, request.board, original.status]
+          );
+          if (!updated.rows.length) {
+            await client.query('ROLLBACK');
+            return res.status(409).json({ error: 'Attendance for ' + targetRoll + ' changed after approval. No bulk changes were saved; submit a new request.' });
+          }
+        }
+        await client.query(
+          `UPDATE record_edit_requests SET status = 'Applied', applied_at = CURRENT_TIMESTAMP
+           WHERE id = $1 AND status = 'Approved'`,
+          [request.id]
+        );
+        await client.query('COMMIT');
+        return res.json({ message: 'Overall attendance changes saved successfully.', saved_count: records.length });
+      } catch (error) {
+        await client.query('ROLLBACK');
+        throw error;
+      } finally {
+        client.release();
+      }
+    } catch (error) {
+      console.error('Bulk overall attendance edit error:', error);
+      res.status(500).json({ error: 'Could not save overall attendance changes.' });
+    }
+  });
+
   app.post('/record-edit-requests/:id/finish', async (req, res) => {
     const facultyId = cleanId(req.body?.facultyId);
     if (!facultyId || isAdmin(facultyId)) return res.status(403).json({ error: 'A valid faculty account is required.' });
@@ -364,47 +444,64 @@ function registerRecordEditRoutes(app, pool) {
           return res.json({ message: 'Approved posted-test edit applied successfully.', test: updated.rows[0] });
         }
         if (request.record_type === 'attendance' && request.roll_no === '*') {
-          const targetRoll = String(req.body?.roll_no || '').trim();
-          if (!targetRoll || !['Present', 'Absent'].includes(newValue)) {
+          const targetRoll = String(req.body?.roll_no || '').trim().toUpperCase();
+          let snapshot;
+          try { snapshot = JSON.parse(request.original_value || '[]'); } catch { snapshot = null; }
+          const original = Array.isArray(snapshot) ? snapshot.find(row => String(row.roll_no || '').trim().toUpperCase() === targetRoll) : null;
+          if (!targetRoll || !original || !['Present', 'Absent'].includes(newValue)) {
             await client.query('ROLLBACK');
-            return res.status(400).json({ error: 'roll_no and a valid Present/Absent value are required.' });
+            return res.status(400).json({ error: 'roll_no must be included in the approved attendance snapshot and a valid status is required.' });
           }
           const updated = await client.query(
             `UPDATE attendance SET status = $1, edited_by = $2, edited_at = CURRENT_TIMESTAMP
              WHERE UPPER(TRIM(roll_no)) = UPPER(TRIM($3))
                AND subject_id = $4 AND attendance_date = $5
+               AND UPPER(TRIM(status)) = UPPER(TRIM($8))
                AND EXISTS (SELECT 1 FROM students s WHERE UPPER(TRIM(s.roll_no)) = UPPER(TRIM(attendance.roll_no)) AND UPPER(TRIM(s.class)) = UPPER(TRIM($6)) AND UPPER(TRIM(s.board)) = UPPER(TRIM($7)))
              RETURNING roll_no`,
-            [newValue, facultyId, targetRoll, request.subject_id, request.attendance_date, request.class_name, request.board]
+            [newValue, facultyId, targetRoll, request.subject_id, request.attendance_date, request.class_name, request.board, original.status]
           );
           if (!updated.rows.length) {
             await client.query('ROLLBACK');
-            return res.status(404).json({ error: 'Attendance record not found for this date and subject.' });
+            return res.status(409).json({ error: 'Attendance changed after overall edit approval was requested. Submit a new request.' });
           }
           await client.query('COMMIT');
           return res.json({ message: 'Approved attendance updated successfully.' });
         }
         if (request.record_type === 'marks' && request.roll_no === '*') {
-          const targetRoll = String(req.body?.roll_no || '').trim();
-          if (!targetRoll) { await client.query('ROLLBACK'); return res.status(400).json({ error: 'roll_no is required.' }); }
-          const target = await client.query('SELECT total_marks FROM marks WHERE UPPER(TRIM(roll_no)) = UPPER(TRIM($1)) AND UPPER(TRIM(test_code)) = UPPER(TRIM($2)) FOR UPDATE', [targetRoll, request.test_code]);
+          const targetRoll = String(req.body?.roll_no || '').trim().toUpperCase();
+          let snapshot;
+          try { snapshot = JSON.parse(request.original_value || '[]'); } catch { snapshot = null; }
+          const original = Array.isArray(snapshot) ? snapshot.find(row => String(row.roll_no || '').trim().toUpperCase() === targetRoll) : null;
+          if (!targetRoll || !original) { await client.query('ROLLBACK'); return res.status(400).json({ error: 'roll_no must be included in the approved marks snapshot.' }); }
+          const target = await client.query('SELECT marks_obtained,total_marks FROM marks WHERE UPPER(TRIM(roll_no)) = UPPER(TRIM($1)) AND UPPER(TRIM(test_code)) = UPPER(TRIM($2)) FOR UPDATE', [targetRoll, request.test_code]);
           if (!target.rows.length) { await client.query('ROLLBACK'); return res.status(404).json({ error: 'Marks record not found for this test code.' }); }
+          if (String(target.rows[0].marks_obtained).trim().toUpperCase() !== String(original.marks_obtained).trim().toUpperCase()) { await client.query('ROLLBACK'); return res.status(409).json({ error: 'Marks changed after overall edit approval was requested. Submit a new request.' }); }
           const value = newValue.toUpperCase();
           const total = Number(target.rows[0].total_marks);
           if (!value || (value !== 'A' && (!Number.isFinite(Number(value)) || Number(value) < 0 || Number(value) > total))) { await client.query('ROLLBACK'); return res.status(400).json({ error: 'Marks must be within the test total, or A for absent.' }); }
           const percent = value === 'A' ? 0 : Number(value) / total * 100;
           const comment = value === 'A' ? 'Absent' : percent >= 90 ? 'Excellent' : percent >= 75 ? 'Very Good' : percent >= 60 ? 'Good' : percent >= 40 ? 'Average' : 'Needs Improvement';
-          await client.query('UPDATE marks SET marks_obtained = $1, comments = $2 WHERE UPPER(TRIM(roll_no)) = UPPER(TRIM($3)) AND UPPER(TRIM(test_code)) = UPPER(TRIM($4))', [value, comment, targetRoll, request.test_code]);
+          const facultyResult = await client.query(
+            'SELECT name FROM faculty WHERE UPPER(TRIM(faculty_id)) = $1 LIMIT 1',
+            [facultyId]
+          );
+          const facultyName = String(facultyResult.rows[0]?.name || facultyId);
+          await client.query(
+            'UPDATE marks SET marks_obtained = $1, comments = $2, updated_by = $3, updated_by_name = $4, updated_at = CURRENT_TIMESTAMP ' +
+            'WHERE UPPER(TRIM(roll_no)) = UPPER(TRIM($5)) AND UPPER(TRIM(test_code)) = UPPER(TRIM($6))',
+            [value, comment, facultyId, facultyName, targetRoll, request.test_code]
+          );
           await client.query('COMMIT');
           return res.json({ message: 'Approved mark updated successfully.' });
         }
         const currentResult = request.record_type === 'marks'
           ? await client.query(
-              'SELECT marks_obtained AS current_value FROM marks WHERE UPPER(TRIM(roll_no)) = UPPER(TRIM($1)) AND UPPER(TRIM(test_code)) = UPPER(TRIM($2))',
+              'SELECT marks_obtained AS current_value FROM marks WHERE UPPER(TRIM(roll_no)) = UPPER(TRIM($1)) AND UPPER(TRIM(test_code)) = UPPER(TRIM($2)) FOR UPDATE',
               [request.roll_no, request.test_code]
             )
           : await client.query(
-              'SELECT status AS current_value FROM attendance WHERE UPPER(TRIM(roll_no)) = UPPER(TRIM($1)) AND subject_id = $2 AND attendance_date = $3',
+              'SELECT status AS current_value FROM attendance WHERE UPPER(TRIM(roll_no)) = UPPER(TRIM($1)) AND subject_id = $2 AND attendance_date = $3 FOR UPDATE',
               [request.roll_no, request.subject_id, request.attendance_date]
             );
         const currentValue = currentResult.rows.length ? String(currentResult.rows[0].current_value).trim() : '';
@@ -445,10 +542,19 @@ function registerRecordEditRoutes(app, pool) {
           }
           const total = Number(totalResult.rows[0].total_marks);
           const comment = clean === 'A' ? 'Absent' : Number(clean) / total * 100 >= 90 ? 'Excellent' : Number(clean) / total * 100 >= 75 ? 'Very Good' : Number(clean) / total * 100 >= 60 ? 'Good' : Number(clean) / total * 100 >= 40 ? 'Average' : 'Needs Improvement';
+          const facultyResult = await client.query(
+            'SELECT name FROM faculty WHERE UPPER(TRIM(faculty_id)) = $1 LIMIT 1',
+            [facultyId]
+          );
+          const facultyName = String(facultyResult.rows[0]?.name || facultyId);
           await client.query(
-            `UPDATE marks SET marks_obtained = $1, comments = $2
-             WHERE UPPER(TRIM(roll_no)) = UPPER(TRIM($3)) AND UPPER(TRIM(test_code)) = UPPER(TRIM($4))`,
-            [clean, comment, request.roll_no, request.test_code]
+            `UPDATE marks
+             SET marks_obtained = $1, comments = $2,
+                 updated_by = $3, updated_by_name = $4,
+                 updated_at = CURRENT_TIMESTAMP
+             WHERE UPPER(TRIM(roll_no)) = UPPER(TRIM($5))
+               AND UPPER(TRIM(test_code)) = UPPER(TRIM($6))`,
+            [clean, comment, facultyId, facultyName, request.roll_no, request.test_code]
           );
         } else {
           if (!['Present', 'Absent'].includes(newValue)) {

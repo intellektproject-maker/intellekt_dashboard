@@ -41,6 +41,8 @@ const [boardFilter, setBoardFilter] = useState("");
     date_of_birth: "",
     batch: "",
     test_writing_day: "",
+    mathematics_test_day: "",
+    physics_test_day: "",
     academic_year_from: "",
     academic_year_to: "",
     parent_name: "",
@@ -118,6 +120,8 @@ const [boardFilter, setBoardFilter] = useState("");
           date_of_birth: enquiry.date_of_birth ? String(enquiry.date_of_birth).slice(0, 10) : "",
           batch: "Regular Batch",
           test_writing_day: enquiry.test_writing_day || "",
+          mathematics_test_day: "",
+          physics_test_day: "",
           academic_year_from: enquiry.academic_year_from ? String(enquiry.academic_year_from) : "",
           academic_year_to: enquiry.academic_year_to ? String(enquiry.academic_year_to) : "",
           parent_name: enquiry.parent_name || "",
@@ -143,6 +147,52 @@ const [boardFilter, setBoardFilter] = useState("");
     })();
     return () => { cancelled = true; };
   }, [admissionEnquiryId, admissionToken, subjects, prefillLoadedId]);
+
+  // Preview the next Regular Student roll number whenever the academic year changes.
+  useEffect(() => {
+    if (form.batch !== "Regular Batch" || editingRollNo) return;
+    const from = String(form.academic_year_from || "").trim();
+    const to = String(form.academic_year_to || "").trim();
+    if (!from || !to) {
+      setRollNoCheck({ checking: false, exists: false, message: "" });
+      setForm((prev) => ({
+        ...prev,
+        roll_no: "",
+        password: prev.password === prev.roll_no ? "" : prev.password,
+      }));
+      return;
+    }
+
+    let cancelled = false;
+    setRollNoCheck({ checking: true, exists: false, message: "Generating roll number..." });
+    (async () => {
+      try {
+        const academicYear = `${from}-${to}`;
+        const response = await fetch(
+          `${API_BASE}/api/enquiry/next-roll-number?academicYear=${encodeURIComponent(academicYear)}`,
+          { cache: "no-store" }
+        );
+        const data = await response.json().catch(() => ({}));
+        if (!response.ok) throw new Error(data.error || "Unable to generate roll number");
+        if (cancelled) return;
+        setForm((prev) => ({
+          ...prev,
+          roll_no: data.roll_no,
+          password: !prev.password || prev.password === prev.roll_no ? data.roll_no : prev.password,
+        }));
+        setRollNoCheck({ checking: false, exists: false, message: "" });
+      } catch (error) {
+        if (cancelled) return;
+        setForm((prev) => ({
+          ...prev,
+          roll_no: "",
+          password: prev.password === prev.roll_no ? "" : prev.password,
+        }));
+        setRollNoCheck({ checking: false, exists: false, message: error.message || "Unable to generate roll number" });
+      }
+    })();
+    return () => { cancelled = true; };
+  }, [form.academic_year_from, form.academic_year_to, form.batch, editingRollNo]);
 
   useEffect(() => {
     setCurrentPage(1);
@@ -195,6 +245,8 @@ const [boardFilter, setBoardFilter] = useState("");
       board: "",
     date_of_birth: "",
     batch: "",
+    mathematics_test_day: "",
+    physics_test_day: "",
     academic_year_from: "",
     academic_year_to: "",
     parent_name: "",
@@ -222,6 +274,8 @@ const [boardFilter, setBoardFilter] = useState("");
       board: "",
     date_of_birth: "",
     batch: "",
+    mathematics_test_day: "",
+    physics_test_day: "",
     academic_year_from: "",
     academic_year_to: "",
     parent_name: "",
@@ -363,6 +417,7 @@ const [boardFilter, setBoardFilter] = useState("");
       setForm((prev) => ({
         ...prev,
         subject_ids: [Number(mathsId)],
+        physics_test_day: "",
       }));
       return;
     }
@@ -376,6 +431,7 @@ const [boardFilter, setBoardFilter] = useState("");
       setForm((prev) => ({
         ...prev,
         subject_ids: [Number(physicsId)],
+        mathematics_test_day: "",
       }));
       return;
     }
@@ -491,6 +547,18 @@ return searchMatch && classMatch && boardMatch;
       return;
     }
 
+    if (admissionEnquiryId && form.batch === "Regular Batch") {
+      const selected = getSelectedSubjectOption();
+      if (["MATHEMATICS", "BOTH"].includes(selected) && !form.mathematics_test_day) {
+        alert("Please select Mathematics Test Day");
+        return;
+      }
+      if (["PHYSICS", "BOTH"].includes(selected) && !form.physics_test_day) {
+        alert("Please select Physics Test Day");
+        return;
+      }
+    }
+
     try {
       setSaving(true);
 
@@ -501,7 +569,9 @@ return searchMatch && classMatch && boardMatch;
         board: form.board.trim(),
         date_of_birth: form.date_of_birth || null,
         batch: form.batch,
-        test_writing_day: form.batch === "Regular Batch" ? form.test_writing_day : null,
+        test_writing_day: form.batch === "Regular Batch" && !admissionEnquiryId ? form.test_writing_day : null,
+        mathematics_test_day: form.batch === "Regular Batch" && admissionEnquiryId && ["MATHEMATICS", "BOTH"].includes(getSelectedSubjectOption()) ? form.mathematics_test_day || null : null,
+        physics_test_day: form.batch === "Regular Batch" && admissionEnquiryId && ["PHYSICS", "BOTH"].includes(getSelectedSubjectOption()) ? form.physics_test_day || null : null,
         academic_year_from: form.academic_year_from || null,
         academic_year_to: form.academic_year_to || null,
         parent_name: form.parent_name.trim(),
@@ -588,6 +658,8 @@ return searchMatch && classMatch && boardMatch;
         date_of_birth: data.date_of_birth ? String(data.date_of_birth).slice(0, 10) : "",
         batch: data.batch || "Regular Batch",
         test_writing_day: data.test_writing_day || "",
+        mathematics_test_day: data.mathematics_test_day ? String(data.mathematics_test_day).slice(0, 10) : "",
+        physics_test_day: data.physics_test_day ? String(data.physics_test_day).slice(0, 10) : "",
         academic_year_from: data.academic_year_from ? String(data.academic_year_from) : "",
         academic_year_to: data.academic_year_to ? String(data.academic_year_to) : "",
         parent_name: data.parent_name || "",
@@ -1165,13 +1237,20 @@ setBoardFilter("");
                   name="roll_no"
                   value={form.roll_no}
                   onChange={handleInputChange}
-                  placeholder="Enter roll number (any format)"
+                  readOnly={form.batch === "Regular Batch" && !editingRollNo}
+                  placeholder={form.batch === "Regular Batch" && !editingRollNo ? "Select academic year to generate" : "Enter roll number"}
                   maxLength={50}
                   autoComplete="off"
                   aria-invalid={rollNoCheck.exists}
-                  className={`w-full border rounded-lg px-4 py-3 outline-none focus:ring-2 focus:ring-blue-400 ${rollNoCheck.exists ? "border-red-500" : ""}`}
+                  className={`w-full border rounded-lg px-4 py-3 outline-none focus:ring-2 focus:ring-blue-400 ${form.batch === "Regular Batch" && !editingRollNo ? "bg-gray-100 cursor-not-allowed" : ""} ${rollNoCheck.exists ? "border-red-500" : ""}`}
                 />
-                {(() => {
+                {form.batch === "Regular Batch" && !editingRollNo && (
+                  <p className="mt-1 text-xs text-gray-500">
+                    {rollNoCheck.checking ? "Generating roll number..." : rollNoCheck.message || "Generated automatically from the selected academic year."}
+                  </p>
+                )}
+                {(form.batch !== "Regular Batch" || editingRollNo) && (() => {
+
                   const lastStudent = students.length
                     ? [...students].sort((a, b) => {
                         const aDate = new Date(a.created_at || a.createdAt || 0).getTime();
@@ -1268,7 +1347,7 @@ setBoardFilter("");
                   ))}
                 </div>
               </div>
-              {form.batch === "Regular Batch" && (
+              {form.batch === "Regular Batch" && !admissionEnquiryId && (
                 <div>
                   <label className="block text-sm font-medium text-gray-700 mb-1">Test Writing Day</label>
                   <select name="test_writing_day" value={form.test_writing_day} onChange={handleInputChange} required className="w-full border rounded-lg px-4 py-3 bg-white">
@@ -1279,7 +1358,7 @@ setBoardFilter("");
               )}
               <div>
                 <label className="block text-sm font-medium text-gray-700 mb-1">Academic Year From</label>
-                <select name="academic_year_from" value={form.academic_year_from} onChange={(e) => setForm((prev) => ({...prev, academic_year_from: e.target.value, academic_year_to: prev.academic_year_to && Number(prev.academic_year_to) > Number(e.target.value) ? prev.academic_year_to : ""}))} className="w-full border rounded-lg px-4 py-3 bg-white">
+                <select name="academic_year_from" value={form.academic_year_from} onChange={(e) => setForm((prev) => ({...prev, academic_year_from: e.target.value, academic_year_to: e.target.value ? String(Number(e.target.value) + 1) : ""}))} className="w-full border rounded-lg px-4 py-3 bg-white">
                   <option value="">Select year</option>
                   {Array.from({length: 4}, (_, i) => new Date().getFullYear() + i).map((year) => <option key={year} value={String(year)}>{year}</option>)}
                 </select>
@@ -1288,7 +1367,7 @@ setBoardFilter("");
                 <label className="block text-sm font-medium text-gray-700 mb-1">Academic Year To</label>
                 <select name="academic_year_to" value={form.academic_year_to} onChange={handleInputChange} className="w-full border rounded-lg px-4 py-3 bg-white">
                   <option value="">Select year</option>
-                  {Array.from({length: 5}, (_, i) => new Date().getFullYear() + i).filter((year) => !form.academic_year_from || year > Number(form.academic_year_from)).map((year) => <option key={year} value={String(year)}>{year}</option>)}
+                  {form.academic_year_from ? [Number(form.academic_year_from) + 1].map((year) => <option key={year} value={String(year)}>{year}</option>) : []}
                 </select>
               </div>
               <div>
@@ -1407,6 +1486,29 @@ setBoardFilter("");
                   </label>
                 </div>
               </div>
+
+              {form.batch === "Regular Batch" && admissionEnquiryId && (
+                <div className="md:col-span-2 grid grid-cols-1 md:grid-cols-2 gap-4">
+                  {["MATHEMATICS", "BOTH"].includes(selectedSubjectOption) && (
+                    <div>
+                      <label className="block text-sm font-medium text-gray-700 mb-1">Mathematics Test Day</label>
+                      <select name="mathematics_test_day" value={form.mathematics_test_day} onChange={handleInputChange} required className="w-full border rounded-lg px-4 py-3 bg-white">
+                        <option value="">Select Mathematics Test Day</option>
+                        {["Sunday", "Monday", "Tuesday"].map((day) => <option key={day} value={day}>{day}</option>)}
+                      </select>
+                    </div>
+                  )}
+                  {["PHYSICS", "BOTH"].includes(selectedSubjectOption) && (
+                    <div>
+                      <label className="block text-sm font-medium text-gray-700 mb-1">Physics Test Day</label>
+                      <select name="physics_test_day" value={form.physics_test_day} onChange={handleInputChange} required className="w-full border rounded-lg px-4 py-3 bg-white">
+                        <option value="">Select Physics Test Day</option>
+                        {["Sunday", "Monday", "Tuesday"].map((day) => <option key={day} value={day}>{day}</option>)}
+                      </select>
+                    </div>
+                  )}
+                </div>
+              )}
 
               <div>
                 <label className="block text-sm font-medium text-gray-700 mb-1">

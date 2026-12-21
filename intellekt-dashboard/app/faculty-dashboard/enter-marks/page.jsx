@@ -2,6 +2,7 @@
 
 import { Suspense, useCallback, useEffect, useMemo, useState } from "react";
 import { useSearchParams } from "next/navigation";
+import { ACADEMIC_YEAR_OPTIONS, filterStudentsByAcademicYear } from "../utils/academicYear";
 
 const API_BASE =
   process.env.NEXT_PUBLIC_API_BASE ||
@@ -20,6 +21,7 @@ function MarksPageContent() {
   const [comments, setComments] = useState({});
   const [errors, setErrors] = useState({});
   const [savedMarks, setSavedMarks] = useState({});
+  const [auditInfo, setAuditInfo] = useState({});
   const [editRequests, setEditRequests] = useState([]);
   const [editingRoll, setEditingRoll] = useState("");
   const [editDraft, setEditDraft] = useState("");
@@ -36,6 +38,7 @@ function MarksPageContent() {
   const [filterClass, setFilterClass] = useState("");
   const [filterBoard, setFilterBoard] = useState("");
   const [filterSubject, setFilterSubject] = useState("");
+  const [selectedAcademicYear, setSelectedAcademicYear] = useState("");
 
   const totalMarks = manualTotal
     ? Number(manualTotal)
@@ -85,6 +88,7 @@ function MarksPageContent() {
     setComments({});
     setErrors({});
     setSavedMarks({});
+    setAuditInfo({});
     setEditRequests([]);
     setEditingRoll("");
     setEditDraft("");
@@ -117,8 +121,13 @@ function MarksPageContent() {
     return "Needs Improvement";
   }
 
-  async function loadStudents() {
+  async function loadStudents(academicYearOverride = selectedAcademicYear) {
+    const yearToUse = String(academicYearOverride || "").trim();
     let hasError = false;
+    if (!yearToUse) {
+      alert("Select academic year");
+      return;
+    }
     if (!testCode || !selectedTest) {
       setTestCodeError("Select test code");
       hasError = true;
@@ -147,21 +156,33 @@ function MarksPageContent() {
       if (!studentsRes.ok) throw new Error(studentsData.error || "Students loading failed");
       if (!marksRes.ok) throw new Error(marksData.error || "Existing marks loading failed");
 
-      const studentList = Array.isArray(studentsData) ? studentsData : [];
-      const existing = Array.isArray(marksData) ? marksData : [];
+      const studentList = filterStudentsByAcademicYear(
+        Array.isArray(studentsData) ? studentsData : [],
+        yearToUse
+      );
+      const allowedRolls = new Set(studentList.map((student) => String(student.roll_no).trim().toUpperCase()));
+      const existing = (Array.isArray(marksData) ? marksData : []).filter((item) =>
+        allowedRolls.has(String(item.roll_no).trim().toUpperCase())
+      );
       const marksMap = {};
       const commentsMap = {};
       const savedMap = {};
+      const auditMap = {};
       existing.forEach((item) => {
         const roll = String(item.roll_no).trim();
         marksMap[roll] = item.marks_obtained == null ? "" : String(item.marks_obtained);
         commentsMap[roll] = item.comments || "";
         savedMap[roll] = true;
+        auditMap[roll] = {
+          name: item.updated_by_name || item.entered_by_name || '',
+          at: item.updated_at || item.entered_at || '',
+        };
       });
       setStudents(studentList);
       setMarks(marksMap);
       setComments(commentsMap);
       setSavedMarks(savedMap);
+      setAuditInfo(auditMap);
       setErrors({});
       setEditingRoll("");
       setEditDraft("");
@@ -529,7 +550,28 @@ function MarksPageContent() {
             </div>
           </div>
 
-          <div className="grid grid-cols-1 gap-5 md:grid-cols-4">
+          <div className="grid grid-cols-1 gap-5 md:grid-cols-5">
+            <div>
+              <label className="mb-2 block text-sm font-semibold text-gray-700">Academic Year</label>
+              <select
+                value={selectedAcademicYear}
+                onChange={(e) => {
+                  const value = e.target.value;
+                  setSelectedAcademicYear(value);
+                  if (value && testCode && selectedTest && Number(totalMarks) > 0) {
+                    loadStudents(value);
+                  } else {
+                    resetTable();
+                  }
+                }}
+                className="w-full rounded-lg border border-gray-300 px-4 py-3"
+              >
+                <option value="">Select Academic Year</option>
+                {ACADEMIC_YEAR_OPTIONS.map((year) => (
+                  <option key={year.value} value={year.value}>{year.label}</option>
+                ))}
+              </select>
+            </div>
             <div>
               <label className="mb-2 block text-sm font-semibold text-gray-700">Test Code</label>
               <select value={testCode} onChange={(e) => handleTestCode(e.target.value)} disabled={loadingTests} className={`w-full rounded-lg border px-4 py-3 outline-none focus:ring-2 focus:ring-blue-500 ${testCodeError ? "border-red-500" : "border-gray-300"}`}>
@@ -605,6 +647,7 @@ function MarksPageContent() {
                     <th className="p-3 text-left">Marks</th>
                     <th className="p-3 text-left">Comment</th>
                     <th className="p-3 text-left">Status</th>
+                    <th className="p-3 text-left">Entered/Updated By</th>
                     <th className="p-3 text-left">Action</th>
                     <th className="p-3 text-left">Error</th>
                   </tr>
@@ -613,6 +656,8 @@ function MarksPageContent() {
                   {students.map((student) => {
                     const roll = String(student.roll_no).trim();
                     const isSaved = Boolean(savedMarks[roll]);
+                    const audit = auditInfo[roll] || {};
+                    const changedAt = audit.at ? new Date(audit.at).toLocaleString() : '-';
                     const request = requestForStudent(roll);
                     const canEdit = overallApproved || request?.status === "Approved";
                     const isEditing = editingRoll === roll;
@@ -635,6 +680,7 @@ function MarksPageContent() {
                             ? <span className="font-semibold text-green-700">Saved · Locked</span>
                             : <span className="font-semibold text-blue-700">New</span>}
                         </td>
+                        <td className="p-3 text-xs text-gray-600">{isSaved ? <>{audit.name || '-'}<br />{changedAt}</> : '-'}</td>
                         <td className="p-3">
                           {isSaved && isEditing ? (
                             <div className="flex flex-wrap gap-2">

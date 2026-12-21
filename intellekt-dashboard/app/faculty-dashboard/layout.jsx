@@ -97,6 +97,11 @@ function FacultyLayoutContent({ children }) {
         <div className="shrink-0 w-full px-6 py-4 border-t border-gray-200 bg-white">
           <Link
             href="/"
+            onClick={(event) => {
+              if (!window.confirm("Are you sure you want to sign out?")) {
+                event.preventDefault();
+              }
+            }}
             className="block w-full text-center bg-red-500 hover:bg-red-600 text-white py-3 rounded-lg font-semibold transition"
           >
             Sign Out

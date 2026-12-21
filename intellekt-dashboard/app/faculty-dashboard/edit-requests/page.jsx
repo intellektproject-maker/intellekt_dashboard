@@ -65,13 +65,22 @@ function currentValueLabel(request) {
     }
     return "Multiple student marks";
   }
+  if (request.record_type === "attendance" && request.roll_no === "*") {
+    try {
+      const rows = JSON.parse(request.original_value || "[]");
+      if (Array.isArray(rows)) return rows.map((row) => String(row.roll_no || "-") + " · " + String(row.test_code || "-") + ": " + String(row.status || "-")).join("; ");
+    } catch {
+      return "Multiple student attendance records";
+    }
+    return "Multiple student attendance records";
+  }
   return request.original_value ?? "-";
 }
 
 function recordLabel(request) {
   if (request.record_type === "schedule") return "Test Schedule · " + (request.test_code || "-");
   return request.record_type === "attendance"
-    ? "Attendance · " + dateLabel(request.attendance_date)
+    ? "Attendance · " + (request.test_code || (request.roll_no === "*" ? "All tests" : "-")) + " · " + dateLabel(request.attendance_date)
     : "Marks · " + (request.test_code || "-") +
       (request.subject_name ? " · " + request.subject_name : "") +
       (request.roll_no === "*" && request.attendance_date ? " · Writing date " + dateLabel(request.attendance_date) : "");
@@ -145,6 +154,12 @@ export default function EditRequestsPage() {
   }
 
   async function apply(request) {
+    const isMarks = String(request.record_type || "").toLowerCase() === "marks";
+    const value = window.prompt(
+      isMarks ? "Enter the approved new marks (or A for absent):" : "Enter the approved attendance status (Present or Absent):",
+      ""
+    );
+    if (value === null || !value.trim()) return;
     const key = request._source + "-" + request.id;
     setBusyId(key);
     setError("");
@@ -154,9 +169,9 @@ export default function EditRequestsPage() {
         : "/record-edit-requests/" + request.id + "/apply";
       await api(path, {
         method: "POST",
-        body: JSON.stringify({ facultyId, newValue: request.requested_value }),
+        body: JSON.stringify({ facultyId, newValue: value.trim() }),
       });
-      window.alert("Approved edit applied successfully.");
+      window.alert("Approved edit saved successfully.");
       await load();
     } catch (e) {
       setError(e.message);
@@ -221,7 +236,7 @@ export default function EditRequestsPage() {
                     <td className="p-3">{scopeLabel(request)}</td>
                     <td className="p-3">{recordLabel(request)}</td>
                     <td className="p-3">{currentValueLabel(request)}</td>
-                    <td className="p-3 font-semibold">{request.record_type === "schedule" ? "Edit schedule permission" : request.roll_no === "*" && request.requested_value === "BULK_EDIT" ? "Overall edit permission" : request.roll_no === "*" && request.requested_value === "BULK_EDIT" ? "Overall edit permission" : request.record_type === "marks" && String(request.original_value ?? "").trim() === String(request.requested_value ?? "").trim() ? "Edit permission" : request.requested_value ?? "-"}</td>
+                    <td className="p-3 font-semibold">{request.record_type === "schedule" ? "Edit schedule permission" : request.roll_no === "*" && request.requested_value === "BULK_EDIT" ? "Overall edit permission" : request.roll_no === "*" && request.requested_value === "BULK_EDIT" ? "Overall edit permission" : request.requested_value === "EDIT_PERMISSION" || request.record_type === "marks" && String(request.original_value ?? "").trim() === String(request.requested_value ?? "").trim() ? "Edit permission" : request.requested_value ?? "-"}</td>
                     <td className="p-3">{dateLabel(request.created_at)}</td>
                     <td className="p-3">
                       <span className={

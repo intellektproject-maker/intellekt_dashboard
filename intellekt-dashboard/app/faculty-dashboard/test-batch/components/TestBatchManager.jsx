@@ -117,6 +117,9 @@ function StudentsSection({ adminId }) {
     academic_year_from: "",
     academic_year_to: "",
     test_series_id: "",
+    physics_test_series_id: "",
+    mathematics_test_series_id: "",
+    same_series_for_both: false,
     subjects: ""
   });
 
@@ -125,7 +128,9 @@ function StudentsSection({ adminId }) {
     setSeries(d.series || []);
     setForm((f) => ({
       ...f,
-      test_series_id: f.test_series_id || (d.series?.[0] ? String(d.series[0].id) : "")
+      test_series_id: f.test_series_id || (d.series?.[0] ? String(d.series[0].id) : ""),
+      physics_test_series_id: f.physics_test_series_id || f.test_series_id || (d.series?.[0] ? String(d.series[0].id) : ""),
+      mathematics_test_series_id: f.mathematics_test_series_id || f.test_series_id || (d.series?.[0] ? String(d.series[0].id) : "")
     }));
   }
 
@@ -175,7 +180,11 @@ function StudentsSection({ adminId }) {
         const board = dash >= 0 ? combined.slice(0, dash).trim() : "";
         const classValue = dash >= 0 ? combined.slice(dash + 1).trim() : "";
         const wanted = String(enquiry.subjects || "").toLowerCase();
-        const subjects = wanted.includes("both") ? "Both" : wanted.includes("phys") ? "Physics" : wanted.includes("math") ? "Mathematics" : "";
+        const hasMath = wanted.includes("math");
+        const hasPhysics = wanted.includes("phys");
+        const subjects = wanted.includes("both") || (hasMath && hasPhysics)
+          ? "Both"
+          : hasPhysics ? "Physics" : hasMath ? "Mathematics" : "";
         if (cancelled) return;
         setForm({
           roll_no: "",
@@ -192,7 +201,10 @@ function StudentsSection({ adminId }) {
           date_of_birth: enquiry.date_of_birth ? String(enquiry.date_of_birth).slice(0, 10) : "",
           academic_year_from: enquiry.academic_year_from ? String(enquiry.academic_year_from) : "",
           academic_year_to: enquiry.academic_year_to ? String(enquiry.academic_year_to) : "",
-          test_series_id: "",
+          test_series_id: series[0] ? String(series[0].id) : "",
+          physics_test_series_id: series[0] ? String(series[0].id) : "",
+          mathematics_test_series_id: series[0] ? String(series[0].id) : "",
+          same_series_for_both: subjects === "Both",
           subjects
         });
         setShowForm(true);
@@ -229,6 +241,9 @@ function StudentsSection({ adminId }) {
       academic_year_from: "",
       academic_year_to: "",
       test_series_id: series[0] ? String(series[0].id) : "",
+      physics_test_series_id: series[0] ? String(series[0].id) : "",
+      mathematics_test_series_id: series[0] ? String(series[0].id) : "",
+      same_series_for_both: false,
       subjects: ""
     };
   }
@@ -265,6 +280,9 @@ function StudentsSection({ adminId }) {
       academic_year_from: s.academic_year_from ? String(s.academic_year_from) : "",
       academic_year_to: s.academic_year_to ? String(s.academic_year_to) : "",
       test_series_id: String(s.test_series_id || ""),
+      physics_test_series_id: String(s.physics_test_series_id || s.test_series_id || ""),
+      mathematics_test_series_id: String(s.mathematics_test_series_id || s.test_series_id || ""),
+      same_series_for_both: String(s.physics_test_series_id || s.test_series_id || "") === String(s.mathematics_test_series_id || s.test_series_id || ""),
       subjects: s.subjects || ""
     });
     setShowForm(true);
@@ -290,7 +308,15 @@ function StudentsSection({ adminId }) {
       if (!form.name.trim()) throw new Error("Student name is required");
       if (!form.class) throw new Error("Select a class");
       if (!form.subjects) throw new Error("Select at least one subject");
-      if (!form.test_series_id) throw new Error("Select a test series");
+      if (admissionEnquiryId) {
+        if (form.subjects === "Physics" && !form.physics_test_series_id) throw new Error("Select Physics Test Series");
+        if (form.subjects === "Mathematics" && !form.mathematics_test_series_id) throw new Error("Select Mathematics Test Series");
+        if (form.subjects === "Both" && (!form.physics_test_series_id || !form.mathematics_test_series_id)) {
+          throw new Error("Select a Test Series for both Mathematics and Physics");
+        }
+      } else if (!form.physics_test_series_id || !form.mathematics_test_series_id) {
+        throw new Error("Select a test series for both Physics and Mathematics");
+      }
       if (form.phone && !/^\d{10}$/.test(form.phone.trim())) {
         throw new Error("Phone number must contain exactly 10 digits");
       }
@@ -304,7 +330,9 @@ function StudentsSection({ adminId }) {
         adminId,
         enquiry_id: admissionEnquiryId || null,
         admission_token: admissionToken || null,
-        test_series_id: Number(form.test_series_id)
+        test_series_id: Number(admissionEnquiryId && form.subjects === "Mathematics" ? form.mathematics_test_series_id : form.physics_test_series_id),
+        physics_test_series_id: Number(form.physics_test_series_id || form.mathematics_test_series_id),
+        mathematics_test_series_id: Number(form.mathematics_test_series_id || form.physics_test_series_id)
       };
 
       if (!payload.password) delete payload.password;
@@ -610,7 +638,7 @@ function StudentsSection({ adminId }) {
                   className="w-full border rounded-lg px-4 py-3 outline-none focus:ring-2 focus:ring-blue-400 bg-white"
                 >
                   <option value="">Select class</option>
-                  <option value="10">10</option>
+                  <option value="10">10th</option>
                   <option value="11">11</option>
                   <option value="12">12</option>
                 </select>
@@ -727,7 +755,20 @@ function StudentsSection({ adminId }) {
                         name="test-batch-subjects"
                         value={value}
                         checked={form.subjects === value}
-                        onChange={(e) => setForm({ ...form, subjects: e.target.value })}
+                        onChange={(e) => {
+                          const nextSubjects = e.target.value;
+                          if (!admissionEnquiryId) {
+                            setForm({ ...form, subjects: nextSubjects });
+                            return;
+                          }
+                          setForm({
+                            ...form,
+                            subjects: nextSubjects,
+                            physics_test_series_id: nextSubjects === "Mathematics" ? form.mathematics_test_series_id : form.physics_test_series_id,
+                            mathematics_test_series_id: nextSubjects === "Physics" ? form.physics_test_series_id : form.mathematics_test_series_id,
+                            same_series_for_both: nextSubjects === "Both" ? form.same_series_for_both : false
+                          });
+                        }}
                         required
                         className="h-4 w-4"
                       />
@@ -738,21 +779,65 @@ function StudentsSection({ adminId }) {
               </div>
 
               <div className="md:col-span-2">
-                <label className="block text-sm font-medium text-gray-700 mb-1">Test Series *</label>
-                <select
-                  value={form.test_series_id}
-                  onChange={(e) => setForm({ ...form, test_series_id: e.target.value })}
-                  required
-                  className="w-full border rounded-lg px-4 py-3 outline-none focus:ring-2 focus:ring-blue-400 bg-white"
-                >
-                  <option value="">Select Test Series</option>
-                  {series.map((s) => (
-                    <option key={s.id} value={s.id}>{s.name}</option>
-                  ))}
-                </select>
-                <p className="text-xs text-gray-500 mt-1">
-                  Choose the Test Series 10, 15 or 30 group for this student.
-                </p>
+                {(!admissionEnquiryId || form.subjects === "Both") && (
+                  <label className="flex items-center gap-2 text-sm font-medium text-gray-700 mb-3">
+                    <input
+                      type="checkbox"
+                      checked={form.same_series_for_both}
+                      onChange={(e) => setForm({
+                        ...form,
+                        same_series_for_both: e.target.checked,
+                        mathematics_test_series_id: e.target.checked ? form.physics_test_series_id : form.mathematics_test_series_id
+                      })}
+                      className="h-4 w-4"
+                    />
+                    Same for both
+                  </label>
+                )}
+                <div className="grid grid-cols-1 md:grid-cols-2 gap-4">
+                  {(!admissionEnquiryId || form.subjects === "Physics" || form.subjects === "Both") && (
+                    <div>
+                      <label className="block text-sm font-medium text-gray-700 mb-1">Physics Test Series *</label>
+                      <select
+                        value={form.physics_test_series_id}
+                        onChange={(e) => setForm({
+                          ...form,
+                          physics_test_series_id: e.target.value,
+                          test_series_id: e.target.value,
+                          mathematics_test_series_id: form.same_series_for_both || (admissionEnquiryId && form.subjects === "Physics")
+                            ? e.target.value
+                            : form.mathematics_test_series_id
+                        })}
+                        required
+                        className="w-full border rounded-lg px-4 py-3 outline-none focus:ring-2 focus:ring-blue-400 bg-white"
+                      >
+                        <option value="">Select Physics Test Series</option>
+                        {series.map((s) => <option key={s.id} value={s.id}>{s.name}</option>)}
+                      </select>
+                    </div>
+                  )}
+                  {(!admissionEnquiryId || form.subjects === "Mathematics" || form.subjects === "Both") && (
+                    <div>
+                      <label className="block text-sm font-medium text-gray-700 mb-1">Mathematics Test Series *</label>
+                      <select
+                        value={form.mathematics_test_series_id}
+                        onChange={(e) => setForm({
+                          ...form,
+                          mathematics_test_series_id: e.target.value,
+                          physics_test_series_id: admissionEnquiryId && form.subjects === "Mathematics"
+                            ? e.target.value
+                            : form.physics_test_series_id,
+                          same_series_for_both: false
+                        })}
+                        required
+                        className="w-full border rounded-lg px-4 py-3 outline-none focus:ring-2 focus:ring-blue-400 bg-white"
+                      >
+                        <option value="">Select Mathematics Test Series</option>
+                        {series.map((s) => <option key={s.id} value={s.id}>{s.name}</option>)}
+                      </select>
+                    </div>
+                  )}
+                </div>
               </div>
 
               <div className="md:col-span-2 flex flex-wrap gap-3 pt-2">
@@ -840,7 +925,7 @@ function MarksSection({ adminId }) {
     <Card>
       <div className="flex flex-wrap gap-3 mb-5"><SeriesSelect series={series} value={seriesFilter} onChange={setSeriesFilter}/><input className="border rounded-lg px-4 py-2 flex-1 min-w-[220px]" placeholder="Search roll number or student" value={search} onChange={e=>setSearch(e.target.value)}/><input className="border rounded-lg px-4 py-2" placeholder="Test code" value={testFilter} onChange={e=>setTestFilter(e.target.value)}/><button onClick={loadMarks} className="bg-blue-700 text-white px-5 py-2 rounded-lg">Refresh</button></div>
       <div className="grid grid-cols-1 sm:grid-cols-3 gap-3 mb-5"><div className="bg-blue-50 rounded-xl p-4"><p className="text-sm text-gray-500">Total Marks</p><p className="text-xl font-bold text-blue-800">{money(summary.total)}</p></div><div className="bg-green-50 rounded-xl p-4"><p className="text-sm text-gray-500">Obtained Marks</p><p className="text-xl font-bold text-green-700">{money(summary.obtained)}</p></div><div className="bg-gray-50 rounded-xl p-4"><p className="text-sm text-gray-500">Percentage</p><p className="text-xl font-bold">{percent(summary.percentage)}%</p></div></div>
-      {loading?<Loading/>:marks.length===0?<p className="text-gray-500">No Test Batch marks found.</p>:<div className="overflow-x-auto"><table className="w-full min-w-[1200px] border-collapse"><thead><tr className="bg-blue-700 text-white"><th className="p-3 text-left">Roll No</th><th className="p-3 text-left">Name</th><th className="p-3 text-left">Series</th><th className="p-3 text-left">Test</th><th className="p-3 text-left">Subject</th><th className="p-3 text-left">Obtained</th><th className="p-3 text-left">Total</th><th className="p-3 text-left">Percentage</th><th className="p-3 text-left">Result</th><th className="p-3 text-left">Actions</th></tr></thead><tbody>{marks.map((m,i)=><tr key={m.id} className={i%2===0?"bg-gray-50 border-b":"bg-white border-b"}><td className="p-3 font-semibold">{m.roll_no}</td><td className="p-3">{m.name}</td><td className="p-3">{m.test_series_name}</td><td className="p-3">{m.test_code}</td><td className="p-3">{m.subject_name}</td><td className="p-3">{m.marks_obtained}</td><td className="p-3">{m.total_marks}</td><td className="p-3">{percent(m.percentage)}%</td><td className="p-3">{m.result_status}</td><td className="p-3"><div className="flex gap-2"><button onClick={()=>edit(m)} className="bg-yellow-500 text-white px-3 py-1 rounded">Request Edit</button><button onClick={()=>remove(m.id)} className="bg-red-600 text-white px-3 py-1 rounded">Delete</button></div></td></tr>)}</tbody></table></div>}
+      {loading?<Loading/>:marks.length===0?<p className="text-gray-500">No Test Batch marks found.</p>:<div className="overflow-x-auto"><table className="w-full min-w-[1200px] border-collapse"><thead><tr className="bg-blue-700 text-white"><th className="p-3 text-left">Roll No</th><th className="p-3 text-left">Name</th><th className="p-3 text-left">Series</th><th className="p-3 text-left">Test</th><th className="p-3 text-left">Subject</th><th className="p-3 text-left">Obtained</th><th className="p-3 text-left">Total</th><th className="p-3 text-left">Percentage</th><th className="p-3 text-left">Result</th><th className="p-3 text-left">Entered/Updated By</th><th className="p-3 text-left">Actions</th></tr></thead><tbody>{marks.map((m,i)=><tr key={m.id} className={i%2===0?"bg-gray-50 border-b":"bg-white border-b"}><td className="p-3 font-semibold">{m.roll_no}</td><td className="p-3">{m.name}</td><td className="p-3">{m.test_series_name}</td><td className="p-3">{m.test_code}</td><td className="p-3">{m.subject_name}</td><td className="p-3">{m.marks_obtained}</td><td className="p-3">{m.total_marks}</td><td className="p-3">{percent(m.percentage)}%</td><td className="p-3">{m.result_status}</td><td className="p-3 text-xs text-gray-600">{m.updated_by_name||m.entered_by_name||"-"}<br />{m.updated_at||m.entered_at||m.created_at?new Date(m.updated_at||m.entered_at||m.created_at).toLocaleString():"-"}</td><td className="p-3"><div className="flex gap-2"><button onClick={()=>edit(m)} className="bg-yellow-500 text-white px-3 py-1 rounded">Request Edit</button><button onClick={()=>remove(m.id)} className="bg-red-600 text-white px-3 py-1 rounded">Delete</button></div></td></tr>)}</tbody></table></div>}
     </Card>
   </div>;
 }
@@ -930,14 +1015,14 @@ function AttendanceSection({ adminId }) {
     setTo(iso(end));
   }
 
-  function setStatus(roll,status){
-    setRows(prev=>prev.map(r=>r.roll_no===roll?{...r,status}:r));
+  function setStatus(rowKey,status){
+    setRows(prev=>prev.map(r=>`${r.roll_no}|${String(r.test_code||'').trim().toUpperCase()}`===rowKey?{...r,status}:r));
   }
 
   async function saveAll(){
     const records=rows
       .filter(r=>r.status==="Present"||r.status==="Absent")
-      .map(r=>({roll_no:r.roll_no,status:r.status}));
+      .map(r=>({roll_no:r.roll_no,test_code:r.test_code,status:r.status}));
 
     if(!records.length){
       setError("Select Present or Absent for at least one eligible student.");
@@ -1065,45 +1150,46 @@ function AttendanceSection({ adminId }) {
                 <th className="p-3 text-left">Series</th>
                 <th className="p-3 text-left">Date</th>
                 <th className="p-3 text-left">Status</th>
-                <th className="p-3 text-left">Request Edit</th>
+                <th className="p-3 text-left">Entered/Updated By</th>
+                <th className="p-3 text-left">Edit</th>
               </tr>
             </thead>
             <tbody>
               {rows.map((r,i)=>(
-                <tr key={r.roll_no} className={i%2===0?"bg-gray-50 border-b":"bg-white border-b"}>
+                <tr key={`${r.roll_no}-${r.test_code}`} className={i%2===0?"bg-gray-50 border-b":"bg-white border-b"}>
                   <td className="p-3 font-semibold">{r.roll_no}</td>
                   <td className="p-3">{r.name}</td>
-                  <td className="p-3 font-medium">{r.test_codes || "-"}</td>
+                  <td className="p-3 font-medium">{r.test_code || "-"}</td>
                   <td className="p-3">{r.test_series_name}</td>
                   <td className="p-3">{formatDate(r.attendance_date||date)}</td>
                   <td className="p-3">
                     {(() => {
-                      const approved=approvedRequestForRow(r);
-                      return <select
-                        className="border rounded px-3 py-2 disabled:bg-gray-100 disabled:text-gray-500 disabled:cursor-not-allowed"
-                        value={r.status||""}
-                        disabled={Boolean(r.id)&&!approved}
-                        onChange={e=>{
-                          if(approved)applyApprovedAttendanceEdit(approved);
-                          else setStatus(r.roll_no,e.target.value);
-                        }}
-                      >
-                        <option value="">Not Marked</option>
-                        <option value="Present">Present</option>
-                        <option value="Absent">Absent</option>
-                      </select>;
+                      const currentStatus = r.status || "";
+                      return (
+                        <div className="flex flex-wrap items-center gap-3">
+                          {["", "Present", "Absent"].map((status) => (
+                            <label
+                              key={status || "not-marked"}
+                              className="inline-flex items-center gap-2 cursor-pointer"
+                            >
+                              <input
+                                type="radio"
+                                name={`test-batch-attendance-${r.roll_no}-${r.test_code}`}
+                                value={status}
+                                checked={currentStatus === status}
+                                onChange={() => setStatus(`${r.roll_no}|${String(r.test_code||'').trim().toUpperCase()}`, status)}
+                                className="h-4 w-4 accent-blue-700"
+                              />
+                              <span>{status || "Not Marked"}</span>
+                            </label>
+                          ))}
+                        </div>
+                      );
                     })()}
                   </td>
+                  <td className="p-3 text-xs text-gray-600">{r.id?(r.edited_by_name||r.marked_by_name||"-"):"-"}<br />{r.id?(r.edited_at||r.marked_at?new Date(r.edited_at||r.marked_at).toLocaleString():"-"):"-"}</td>
                   <td className="p-3">
-                    {r.id && !approvedRequestForRow(r) ? (
-                      <select className="border rounded px-3 py-1" value="" onChange={e=>editStatus(r.id,e.target.value)}>
-                        <option value="">Request Edit</option>
-                        <option value="Present">Present</option>
-                        <option value="Absent">Absent</option>
-                      </select>
-                    ) : approvedRequestForRow(r) ? (
-                      <button onClick={()=>applyApprovedAttendanceEdit(approvedRequestForRow(r))} className="bg-green-600 text-white px-3 py-2 rounded">Apply Approved Edit</button>
-                    ) : "-"}
+                    Change status above, then Save
                   </td>
                 </tr>
               ))}

@@ -14,7 +14,7 @@ const subjectMap = {
 };
 
 const subjectNameMap = {
-  1: "MATHS",
+  1: "MATHEMATICS",
   2: "PHYSICS",
 };
 
@@ -25,12 +25,16 @@ function toInputDate(value) {
 
 function formatDate(value) {
   if (!value) return "-";
+  const raw = String(value).slice(0, 10);
+  const parts = raw.split("-");
+  if (parts.length === 3 && parts.every((part) => /^\\d{1,4}$/.test(part))) {
+    return parts[2] + "/" + parts[1] + "/" + parts[0];
+  }
   const date = new Date(value);
-  if (Number.isNaN(date.getTime())) return String(value).slice(0, 10);
-
-  return date.toLocaleDateString("en-IN", {
+  if (Number.isNaN(date.getTime())) return raw;
+  return date.toLocaleDateString("en-GB", {
     day: "2-digit",
-    month: "short",
+    month: "2-digit",
     year: "numeric",
   });
 }
@@ -69,9 +73,9 @@ function formatDateTime(value) {
   const date = new Date(value);
   if (Number.isNaN(date.getTime())) return value;
 
-  return `${date.toLocaleDateString("en-IN", {
+  return `${date.toLocaleDateString("en-GB", {
     day: "2-digit",
-    month: "short",
+    month: "2-digit",
     year: "numeric",
   })}, ${date.toLocaleTimeString("en-IN", {
     hour: "2-digit",
@@ -380,7 +384,7 @@ const [classesLoading, setClassesLoading] = useState(false);
             <td>${row.name || ""}</td>
             <td>${row.class || ""}</td>
             <td>${row.board || ""}</td>
-            <td>${subjectNameMap[row.subject_id] || row.subject_id || ""}</td>
+            <td>${subjectNameMap[Number(row.subject_id)] || (String(row.subject_id || "").toUpperCase() === "MATHS" ? "MATHEMATICS" : String(row.subject_id || "").toUpperCase() === "PHYSICS" ? "PHYSICS" : row.subject_id || "")}</td>
             <td>${formatDate(row.attendance_date)}</td>
             <td>${formatTime(row.attendance_time)}</td>
             <td>${row.status || ""}</td>
@@ -774,16 +778,23 @@ function AttendanceTable({
 
               <td className="py-3 px-2">
                 {row.isEditing ? (
-                  <select
-                    value={row.editedStatus}
-                    onChange={(e) =>
-                      handleEditedStatusChange(rowKey, e.target.value, type)
-                    }
-                    className="border rounded-lg px-3 py-2"
-                  >
-                    <option value="Present">Present</option>
-                    <option value="Absent">Absent</option>
-                  </select>
+                  <div className="flex flex-wrap items-center gap-3">
+                    {['Present', 'Absent'].map((status) => (
+                      <label key={status} className="inline-flex items-center gap-2 cursor-pointer">
+                        <input
+                          type="radio"
+                          name={`attendance-report-${rowKey}`}
+                          value={status}
+                          checked={row.editedStatus === status}
+                          onChange={(e) =>
+                            handleEditedStatusChange(rowKey, e.target.value, type)
+                          }
+                          className="h-4 w-4 accent-blue-700"
+                        />
+                        <span>{status}</span>
+                      </label>
+                    ))}
+                  </div>
                 ) : (
                   <span>{row.status}</span>
                 )}

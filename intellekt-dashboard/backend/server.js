@@ -33,7 +33,8 @@ function parseRegularTestCode(testCode) {
 	const attemptMatch = raw.match(/\s+TEST\s*(\d+)$/i);
 	const attempt = attemptMatch ? Number(attemptMatch[1]) : null;
 	const base = attemptMatch ? raw.slice(0, attemptMatch.index).trim() : raw;
-	const match = base.match(/^([SCI])(7|8|9|10|11|12)(M|P)(\d{1,3})C(.+)$/i);
+	// Accept chapter suffixes both with the explicit C marker and in existing codes such as C10M50VOLUME1.
+	const match = base.match(/^([SCI])(7|8|9|10|11|12)(M|P)(\d{1,3})C?(.+)$/i);
 	if (!match) return null;
 	const [, boardCode, classCode, subjectCodeRaw, marksCode, chapterRaw] = match;
 	const subjectCode = subjectCodeRaw.toUpperCase();
@@ -321,6 +322,117 @@ app.post('/login', async (req, res) => {
 /* =========================================================
    RESET PASSWORD
 ========================================================= */
+/* Student-only login for the Test Batch mobile APK.
+   * This endpoint does not alter the dashboard's Regular Student login. */
+// Sync eligible Regular Batch students into the Test Batch workflow while
+// preserving their original roll numbers. Existing Test Batch rows are left
+// unchanged so their series and profile settings remain intact.
+async function syncRegularStudentsToTestBatch() {
+  const regularResult = await pool.query(
+    "SELECT * FROM students WHERE UPPER(TRIM(roll_no)) ~ '^(?:[0-9]{2,4})?IA[0-9]{3,}$'"
+  );
+  const seriesResult = await pool.query(
+    "SELECT id FROM test_series WHERE name = 'Test Series 10' ORDER BY id LIMIT 1"
+  );
+  if (!seriesResult.rows.length) {
+    throw new Error("Test Series 10 is missing; cannot assign converted students");
+  }
+  const defaultSeriesId = seriesResult.rows[0].id;
+  let inserted = 0;
+
+  for (const student of regularResult.rows) {
+    const rollNo = String(student.roll_no || '').trim().toUpperCase();
+    const password = student.password;
+    if (!rollNo || password == null || String(password).length === 0) continue;
+
+    const subjectText = String(student.subjects ?? student.subject ?? student.subject_name ?? '').toLowerCase();
+    const hasMath = /math|mathemat/.test(subjectText);
+    const hasPhysics = /phys/.test(subjectText);
+    const subjects = hasMath && !hasPhysics
+      ? 'Mathematics'
+      : hasPhysics && !hasMath
+        ? 'Physics'
+        : 'Both';
+
+    const result = await pool.query(
+      `INSERT INTO test_batch_students
+        (roll_no,name,class,board,mode_of_education,subjects,password,must_reset_password,test_series_id)
+       VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9)
+       ON CONFLICT (roll_no) DO NOTHING
+       RETURNING roll_no`,
+      [
+        rollNo,
+        String(student.name || student.full_name || rollNo),
+        student.class ?? student.class_name ?? student.standard ?? null,
+        student.board ?? student.board_name ?? null,
+        student.mode_of_education ?? null,
+        subjects,
+        String(password),
+        student.must_reset_password === true,
+        defaultSeriesId
+      ]
+    );
+    inserted += result.rowCount || 0;
+  }
+  return { scanned: regularResult.rows.length, inserted };
+}
+
+/* Student login for the Test Batch APK.
+   First authenticate existing Test Batch records; if absent, authenticate
+   against Regular Batch students and convert the eligible IA roll number into
+   the Test Batch workflow without changing that roll number. */
+app.post('/mobile/login', async (req, res) => {
+  const { id, password } = req.body || {};
+  const rollNo = String(id || '').trim().toUpperCase();
+  if (!rollNo || !password) return res.status(400).json({ error: 'Student ID and password are required' });
+  if (!/^(?:[0-9]{2,4})?IA[0-9]{3,}$/i.test(rollNo)) {
+    return res.status(400).json({ error: 'Use your existing IA student roll number' });
+  }
+
+  try {
+    const testBatchResult = await pool.query(
+      'SELECT roll_no, name, password, must_reset_password FROM test_batch_students WHERE UPPER(TRIM(roll_no)) = UPPER(TRIM($1)) LIMIT 1',
+      [rollNo]
+    );
+    if (testBatchResult.rows.length) {
+      const student = testBatchResult.rows[0];
+      if (String(student.password) !== String(password)) {
+        return res.status(401).json({ error: 'Invalid student ID or password' });
+      }
+      return res.json({
+        success: true,
+        role: 'test-batch-student',
+        studentType: 'test_batch',
+        id: student.roll_no,
+        name: student.name || '',
+        mustResetPassword: student.must_reset_password === true
+      });
+    }
+
+    const regularResult = await pool.query(
+      'SELECT * FROM students WHERE UPPER(TRIM(roll_no)) = UPPER(TRIM($1)) LIMIT 1',
+      [rollNo]
+    );
+    if (!regularResult.rows.length || String(regularResult.rows[0].password) !== String(password)) {
+      return res.status(401).json({ error: 'Invalid student ID or password' });
+    }
+
+    await syncRegularStudentsToTestBatch();
+    const student = regularResult.rows[0];
+    return res.json({
+      success: true,
+      role: 'test-batch-student',
+      studentType: 'test_batch',
+      id: String(student.roll_no).trim().toUpperCase(),
+      name: student.name || student.full_name || '',
+      mustResetPassword: student.must_reset_password === true
+    });
+  } catch (err) {
+    console.error('POST /mobile/login error:', err);
+    res.status(500).json({ error: 'Server error' });
+  }
+});
+
 app.put('/reset-password', async (req, res) => {
 	const { id, role, newPassword } = req.body;
 
@@ -400,9 +512,10 @@ app.get('/attendance/:rollNo', async (req, res) => {
 	const { rollNo } = req.params;
 
 	try {
+        await ensureRecordAuditSchema();
 		const result = await pool.query(
 			`
-				SELECT roll_no, subject_id, attendance_date, status, updated_by
+				SELECT roll_no, subject_id, attendance_date, status, updated_by, updated_by_name, marked_at, edited_by, edited_by_name, edited_at
 				FROM attendance
 				WHERE UPPER(TRIM(roll_no)) = UPPER(TRIM($1))
 				ORDER BY attendance_date DESC
@@ -423,14 +536,18 @@ app.get('/marks/:roll', async (req, res) => {
   const { roll } = req.params;
 
   try {
+    await ensureRecordAuditSchema();
     const result = await pool.query(
       `
       SELECT 
         m.test_code,
         m.marks_obtained,
         m.comments,
+        m.entered_by, m.entered_by_name, m.entered_at,
+        m.updated_by, m.updated_by_name, m.updated_at,
         COALESCE(m.total_marks, t.total_marks) AS total_marks,
         t.test_date,
+        t.portion,
         t.subject_id,
         t.chapter,
         CASE
@@ -1703,7 +1820,7 @@ app.get('/faculty/:id', async (req, res) => {
 /* =========================================================
 	MARKS SAVE / MANAGE / UPDATE
 	========================================================= */
-app.post('/marks', async (req, res) => {
+app.post('/marks', requireRecordAuditActor, async (req, res) => {
 	const { records } = req.body || {};
 	if (!Array.isArray(records) || records.length === 0) {
 		return res.status(400).json({ error: 'records are required' });
@@ -1781,10 +1898,10 @@ app.post('/marks', async (req, res) => {
 				}
 			}
 			await client.query(
-				`INSERT INTO marks (roll_no, student_name, test_code, marks_obtained, comments, total_marks)
-				 VALUES ($1, $2, $3, $4, $5, $6)
-				 ON CONFLICT (roll_no, test_code) DO NOTHING`,
-				[student.roll_no, student.name, canonicalCode, cleanMarks, cleanMarks === 'A' ? 'Absent' : (record.comments || null), totalMarks]
+				`INSERT INTO marks (roll_no, student_name, test_code, marks_obtained, comments, total_marks, entered_by, entered_by_name, entered_at, updated_by, updated_by_name, updated_at)
+         VALUES ($1,$2,$3,$4,$5,$6,$7,$8,CURRENT_TIMESTAMP,$7,$8,CURRENT_TIMESTAMP)
+         ON CONFLICT (roll_no, test_code) DO NOTHING`,
+				[student.roll_no, student.name, canonicalCode, cleanMarks, cleanMarks === 'A' ? 'Absent' : (record.comments || null), totalMarks, req.recordAuditActor.id, req.recordAuditActor.name]
 			);
 			await client.query(
 				"DELETE FROM student_notifications WHERE UPPER(TRIM(roll_no)) = UPPER(TRIM($1)) AND module_name = 'marks'",
@@ -1824,6 +1941,7 @@ app.get('/marks', async (req, res) => {
 	let { name, className, board, testCode } = req.query;
 
 	try {
+        await ensureRecordAuditSchema();
 		if (className && String(className).includes('-') && !board) {
 			const value = String(className).trim();
 			const lastDash = value.lastIndexOf('-');
@@ -1840,8 +1958,10 @@ app.get('/marks', async (req, res) => {
 				TRIM(s.board) AS board,
 				m.test_code,
 				m.marks_obtained,
-				m.comments,
-				COALESCE(m.total_marks, t.total_marks) AS total_marks
+        m.comments,
+        m.entered_by, m.entered_by_name, m.entered_at,
+        m.updated_by, m.updated_by_name, m.updated_at,
+        COALESCE(m.total_marks, t.total_marks) AS total_marks
 			FROM marks m
 			JOIN students s
 				ON UPPER(TRIM(m.roll_no)) = UPPER(TRIM(s.roll_no))
@@ -1884,7 +2004,7 @@ app.get('/marks', async (req, res) => {
 		});
 	}
 });
-app.put('/marks/:roll_no/:test_code', async (req, res) => {
+app.put('/marks/:roll_no/:test_code', requireRecordAuditActor, async (req, res) => {
   const editorId = String(req.get('x-admin-id') || req.body?.adminId || '').trim().toUpperCase();
   if (!['IG001', 'IG002'].includes(editorId)) {
     return res.status(403).json({ error: 'Faculty must obtain admin approval before editing marks.' });
@@ -1940,15 +2060,20 @@ const newComment = (() => {
 			`
 			UPDATE marks
 			SET marks_obtained = $1,
-				comments = $2
-			WHERE UPPER(TRIM(roll_no)) = UPPER(TRIM($3))
-			AND UPPER(TRIM(test_code)) = UPPER(TRIM($4))
+        comments = $2,
+        updated_by = $5,
+        updated_by_name = $6,
+        updated_at = CURRENT_TIMESTAMP
+      WHERE UPPER(TRIM(roll_no)) = UPPER(TRIM($3))
+      AND UPPER(TRIM(test_code)) = UPPER(TRIM($4))
 			`,
 			[
 				cleanMarks,
-				newComment,
-				roll_no,
-				test_code
+        newComment,
+        roll_no,
+        test_code,
+        req.recordAuditActor.id,
+        req.recordAuditActor.name
 			]
 		);
 
@@ -1958,7 +2083,10 @@ const newComment = (() => {
 		res.status(500).json({ error: 'Failed to update marks' });
 	}
 });
-app.put('/update-marks', async (req, res) => {
+app.put('/update-marks', requireRecordAuditActor, async (req, res) => {
+  if (!['IG001','IG002'].includes(req.recordAuditActor.id)) {
+    return res.status(403).json({ error: 'Faculty must obtain admin approval before editing marks.' });
+  }
 	const { name, test_code, marks_obtained } = req.body;
 
 	try {
@@ -1990,13 +2118,16 @@ app.put('/update-marks', async (req, res) => {
 		await pool.query(
 			`
 			UPDATE marks
-			SET marks_obtained = $1
-			FROM students
+			SET marks_obtained = $1,
+        updated_by = $4,
+        updated_by_name = $5,
+        updated_at = CURRENT_TIMESTAMP
+      FROM students
 			WHERE marks.roll_no = students.roll_no
 			AND students.name = $2
 			AND UPPER(TRIM(marks.test_code)) = UPPER(TRIM($3))
 			`,
-			[ obtainedMarks, name, test_code ]
+			[ obtainedMarks, name, test_code, req.recordAuditActor.id, req.recordAuditActor.name ]
 		);
 
 		res.json({ message: 'Marks updated' });
@@ -2174,6 +2305,7 @@ app.get('/attendance', async (req, res) => {
 	}
 
 	try {
+        await ensureRecordAuditSchema();
 		if (mode === 'report') {
 			if (!classBoard || !from || !to) {
 				return res.status(400).json({
@@ -2197,10 +2329,10 @@ app.get('/attendance', async (req, res) => {
 						a.attendance_date,
 						a.attendance_time,
 						a.status,
-						a.updated_by,
-						a.marked_at,
-						a.edited_by,
-						a.edited_at
+                        a.updated_by, a.updated_by_name,
+                        a.marked_at,
+                        a.edited_by, a.edited_by_name,
+                        a.edited_at
 					FROM attendance a
 					JOIN students s
 					ON UPPER(TRIM(a.roll_no)) = UPPER(TRIM(s.roll_no))
@@ -2239,10 +2371,10 @@ app.get('/attendance', async (req, res) => {
 						a.attendance_date,
 						a.attendance_time,
 						a.status,
-						a.updated_by,
-						a.marked_at,
-						a.edited_by,
-						a.edited_at
+                        a.updated_by, a.updated_by_name,
+                        a.marked_at,
+                        a.edited_by, a.edited_by_name,
+                        a.edited_at
 					FROM attendance a
 					JOIN students s
 					ON UPPER(TRIM(a.roll_no)) = UPPER(TRIM(s.roll_no))
@@ -2300,10 +2432,10 @@ app.get('/attendance/:rollNo', async (req, res) => {
 					attendance_date,
 					attendance_time,
 					status,
-					updated_by,
-					marked_at,
-					edited_by,
-					edited_at
+                    updated_by, updated_by_name,
+                    marked_at,
+                    edited_by, edited_by_name,
+                    edited_at
 				FROM attendance
 				WHERE UPPER(TRIM(roll_no)) = UPPER(TRIM($1))
 				ORDER BY attendance_date DESC, attendance_time DESC
@@ -2318,7 +2450,7 @@ app.get('/attendance/:rollNo', async (req, res) => {
 	}
 });
 
-app.post('/attendance', async (req, res) => {
+app.post('/attendance', requireRecordAuditActor, async (req, res) => {
 	const { records, subject, facultyId, overwrite = false } = req.body;
 	const selectedDate = req.body.date || req.body.attendanceDate;
 
@@ -2394,26 +2526,28 @@ if (!subject && !isSundayMode) {
 						`
 						UPDATE attendance
 						SET status = $1,
-							updated_by = $2,
-							attendance_time = CURRENT_TIME,
-							marked_at = COALESCE(marked_at, CURRENT_TIMESTAMP),
-							edited_by = $2,
-							edited_at = CURRENT_TIMESTAMP
-						WHERE UPPER(TRIM(roll_no)) = UPPER(TRIM($3))
-						AND subject_id = $4
-						AND attendance_date = $5
+              updated_by = $2,
+              updated_by_name = $3,
+              attendance_time = CURRENT_TIME,
+              marked_at = COALESCE(marked_at, CURRENT_TIMESTAMP),
+              edited_by = $2,
+              edited_by_name = $3,
+              edited_at = CURRENT_TIMESTAMP
+            WHERE UPPER(TRIM(roll_no)) = UPPER(TRIM($4))
+            AND subject_id = $5
+            AND attendance_date = $6
 						`,
-						[record.status, facultyId, record.roll_no, subject, selectedDate]
+						[record.status, req.recordAuditActor.id, req.recordAuditActor.name, record.roll_no, subject, selectedDate]
 					);
 				}
 			} else {
 				await client.query(
 					`
 					INSERT INTO attendance
-						(roll_no, subject_id, attendance_date, attendance_time, status, updated_by, marked_at)
-					VALUES ($1, $2, $3, CURRENT_TIME, $4, $5, CURRENT_TIMESTAMP)
+						(roll_no, subject_id, attendance_date, attendance_time, status, updated_by, updated_by_name, marked_at)
+          VALUES ($1,$2,$3,CURRENT_TIME,$4,$5,$6,CURRENT_TIMESTAMP)
 					`,
-					[record.roll_no, subject, selectedDate, record.status, facultyId]
+					[record.roll_no, subject, selectedDate, record.status, req.recordAuditActor.id, req.recordAuditActor.name]
 				);
 			}
 		}
@@ -2482,7 +2616,7 @@ if (!subject && !isSundayMode) {
 		client.release();
 	}
 });
-app.put('/attendance', async (req, res) => {
+app.put('/attendance', requireRecordAuditActor, async (req, res) => {
   const editorId = String(req.get('x-admin-id') || req.body?.adminId || '').trim().toUpperCase();
   if (!['IG001', 'IG002'].includes(editorId)) {
     return res.status(403).json({ error: 'Faculty must obtain admin approval before editing attendance.' });
@@ -2529,14 +2663,17 @@ app.put('/attendance', async (req, res) => {
 				`
 				UPDATE attendance
 				SET status = $1,
-					edited_by = $2,
-					edited_at = CURRENT_TIMESTAMP
-				WHERE UPPER(TRIM(roll_no)) = UPPER(TRIM($3))
-				AND subject_id = $4
-				AND attendance_date = $5
-				RETURNING *
+          updated_by = $2,
+          updated_by_name = $3,
+          edited_by = $2,
+          edited_by_name = $3,
+          edited_at = CURRENT_TIMESTAMP
+				WHERE UPPER(TRIM(roll_no)) = UPPER(TRIM($4))
+        AND subject_id = $5
+        AND attendance_date = $6
+        RETURNING *
 				`,
-				[record.status, facultyId, record.roll_no, subject, selectedDate]
+				[record.status, req.recordAuditActor.id, req.recordAuditActor.name, record.roll_no, subject, selectedDate]
 			);
 
 			if (result.rows.length === 0) {
@@ -3373,123 +3510,125 @@ app.get('/students-by-class/:class', async (req, res) => {
 		res.status(500).json({ error: 'Database error' });
 	}
 });
-app.get('/regular-test-code/:testCode', async (req, res) => {
-	const parsed = parseRegularTestCode(req.params.testCode);
-	if (!parsed) {
-		return res.status(400).json({ error: 'Invalid test code. Expected board + class + subject + total marks + C + chapter, e.g. S12M50C11.' });
-	}
-	try {
-		const subjectAliases = parsed.subjectCode === 'M'
-			? ['mathematics', 'maths', 'math']
-			: ['physics', 'phy'];
-		const subjectResult = await pool.query(
-			'SELECT subject_id, subject_name FROM subjects WHERE LOWER(TRIM(subject_name)) = ANY($1::text[]) LIMIT 1',
-			[subjectAliases]
-		);
-		if (!subjectResult.rows.length) {
-			return res.status(400).json({ error: 'Subject abbreviation ' + parsed.subjectCode + ' is not configured in the subjects table.' });
-		}
-		const duplicateResult = await pool.query(
-			`SELECT
-					EXISTS (SELECT 1 FROM marks WHERE UPPER(TRIM(test_code)) = UPPER(TRIM($1))) AS has_marks,
-					EXISTS (SELECT 1 FROM tests WHERE UPPER(TRIM(test_code)) = UPPER(TRIM($1))) AS has_test`,
-			[parsed.canonicalCode]
-		);
-		const metadataResult = await pool.query(
-			`SELECT test_date, portion, chapter, class, board, total_marks
-				 FROM tests WHERE UPPER(TRIM(test_code)) = UPPER(TRIM($1)) LIMIT 1`,
-			[parsed.canonicalCode]
-		);
-		const savedTotalResult = await pool.query(
-			'SELECT total_marks FROM marks WHERE UPPER(TRIM(test_code)) = UPPER(TRIM($1)) LIMIT 1',
-			[parsed.canonicalCode]
-		);
-		const metadata = metadataResult.rows[0] || {};
-
-		return res.json({
-			...parsed,
-			subjectId: subjectResult.rows[0].subject_id,
-			subjectName: subjectResult.rows[0].subject_name,
-			duplicate: duplicateResult.rows[0].has_marks === true || duplicateResult.rows[0].has_test === true,
-			hasMarks: duplicateResult.rows[0].has_marks === true,
-			testDate: metadata.test_date ? String(metadata.test_date).slice(0, 10) : '',
-			portion: metadata.portion || '',
-			chapter: metadata.chapter || parsed.chapter,
-			className: metadata.class || parsed.className,
-			board: metadata.board || parsed.board,
-			totalMarks: metadata.total_marks || savedTotalResult.rows[0]?.total_marks || parsed.totalMarks
-		});
-	} catch (err) {
-		console.error('GET /regular-test-code/:testCode error:', err);
-		return res.status(500).json({ error: 'Failed to validate regular test code', details: err.message });
-	}
+// Return the most recently added Regular Student roll number for mobile admission.
+app.get('/students/last-roll-number', async (req, res) => {
+  try {
+    const result = await pool.query(`
+      SELECT roll_no
+      FROM students
+      WHERE roll_no IS NOT NULL
+        AND TRIM(roll_no) <> ''
+      ORDER BY created_at DESC NULLS LAST, roll_no DESC
+      LIMIT 1
+    `);
+    res.json({
+      last_roll_no: result.rows[0]?.roll_no ?? null
+    });
+  } catch (err) {
+    console.error('GET /students/last-roll-number error:', err);
+    res.status(500).json({ error: 'Failed to fetch the last regular student roll number' });
+  }
 });
 
-app.get('/enter-marks-students', async (req, res) => {
-	const { className, board, testCode, subjectId } = req.query || {};
-	if (!className || !board || !testCode) {
-		return res.status(400).json({ error: 'className, board and testCode are required' });
-	}
-	try {
-		// Manual test-code flow is explicitly scoped to Regular Batch.
-		if (subjectId) {
-			const parsed = parseRegularTestCode(testCode);
-			if (!parsed) return res.status(400).json({ error: 'Invalid Regular Batch test code.' });
-			if (String(className).trim() !== parsed.className ||
-				normalizeTestBatchBoard(board) !== normalizeTestBatchBoard(parsed.board)) {
-				return res.status(400).json({ error: 'Selected class or board does not match the test code.' });
-			}
-			const result = await pool.query(
-				`SELECT s.roll_no, s.name, m.marks_obtained, m.comments, m.total_marks
-				 FROM students s
-				 JOIN student_subjects ss ON UPPER(TRIM(ss.roll_no)) = UPPER(TRIM(s.roll_no))
-				 LEFT JOIN marks m ON UPPER(TRIM(m.roll_no)) = UPPER(TRIM(s.roll_no))
-				   AND UPPER(TRIM(m.test_code)) = UPPER(TRIM($4))
-				 WHERE TRIM(s.class) = TRIM($1)
-				   AND (CASE WHEN UPPER(TRIM(s.board)) IN ('ISC', 'ICSE') THEN 'ISC' ELSE UPPER(TRIM(s.board)) END) =
-				     (CASE WHEN UPPER(TRIM($2)) IN ('ISC', 'ICSE') THEN 'ISC' ELSE UPPER(TRIM($2)) END)
-				   AND (s.batch IS NULL OR LOWER(TRIM(s.batch)) = 'regular batch')
-				   AND ss.subject_id = $3
-				 ORDER BY s.roll_no ASC`,
-				[String(className).trim(), String(board).trim(), Number(subjectId), parsed.canonicalCode]
-			);
-			return res.json(result.rows);
-		}
+// Academic-year based Regular Student roll numbers. Configure the department
+// code with ROLL_NUMBER_DEPT_CODE; it defaults to IA.
+function parseAcademicYearRange(value) {
+  const match = String(value || '').trim().match(/^(\d{4})-(\d{4})$/);
+  if (!match || Number(match[2]) !== Number(match[1]) + 1) {
+    throw new Error('Academic year must use YYYY-YYYY format with consecutive years (for example, 2027-2028).');
+  }
+  return { startYear: match[1], endYear: match[2] };
+}
 
-		// Preserve the existing posted-test path for any other legacy caller.
-		const testResult = await pool.query(
-			'SELECT subject_id, TRIM(class) AS class, TRIM(board) AS board FROM tests WHERE UPPER(TRIM(test_code)) = UPPER(TRIM($1))',
-			[testCode]
-		);
-		if (!testResult.rows.length) return res.status(404).json({ error: 'Test not found' });
-		const test = testResult.rows[0];
-		if (String(test.class).trim() !== String(className).trim() ||
-			String(test.board).trim().toUpperCase() !== String(board).trim().toUpperCase()) {
-			return res.status(400).json({ error: 'Selected test does not match selected class/board' });
-		}
-		const result = await pool.query(
-			`SELECT DISTINCT s.roll_no, s.name, m.marks_obtained, m.comments,
-			        COALESCE(m.total_marks, t.total_marks) AS total_marks
-			 FROM students s
-			 JOIN student_subjects ss ON UPPER(TRIM(s.roll_no)) = UPPER(TRIM(ss.roll_no))
-			 JOIN tests t ON UPPER(TRIM(t.test_code)) = UPPER(TRIM($3))
-			 LEFT JOIN marks m ON UPPER(TRIM(m.roll_no)) = UPPER(TRIM(s.roll_no))
-			   AND UPPER(TRIM(m.test_code)) = UPPER(TRIM(t.test_code))
-			 WHERE TRIM(s.class) = TRIM($1) AND UPPER(TRIM(s.board)) = UPPER(TRIM($2))
-			   AND ss.subject_id = t.subject_id
-			 ORDER BY s.roll_no ASC`,
-			[className, board, testCode]
-		);
-		return res.json(result.rows);
-	} catch (err) {
-		console.error('GET /enter-marks-students error:', err);
-		return res.status(500).json({ error: 'Failed to fetch students', details: err.message });
-	}
+function getRollNumberDepartmentCode(requestedCode) {
+  const code = String(requestedCode || process.env.ROLL_NUMBER_DEPT_CODE || 'IA').trim().toUpperCase();
+  if (!/^[A-Z]{2,6}$/.test(code)) throw new Error('Roll number department code must contain 2 to 6 letters.');
+  return code;
+}
+
+async function generateRollNumber(db, academicYear, { reserve = false, departmentCode: requestedCode, inTransaction = false } = {}) {
+  const { startYear } = parseAcademicYearRange(academicYear);
+  const departmentCode = getRollNumberDepartmentCode(requestedCode);
+  const prefix = startYear.slice(-2) + departmentCode;
+  const sourceTable = departmentCode === 'IAT' ? 'public.test_batch_students' : 'public.students';
+
+  // A reservation must use one database connection and one transaction.
+  // Otherwise PostgreSQL releases the FOR UPDATE lock between pool.query calls.
+  const client = reserve && !inTransaction && typeof db.connect === 'function' ? await db.connect() : db;
+  let transactionStarted = false;
+  try {
+    if (reserve && !inTransaction) {
+      await client.query('BEGIN');
+      transactionStarted = true;
+    }
+    if (reserve) {
+      await client.query(
+        "INSERT INTO public.student_roll_number_sequences (academic_year_start, department_code, last_sequence) VALUES ($1, $2, 0) ON CONFLICT (academic_year_start, department_code) DO NOTHING",
+        [startYear, departmentCode]
+      );
+      await client.query(
+        "SELECT last_sequence FROM public.student_roll_number_sequences WHERE academic_year_start=$1 AND department_code=$2 FOR UPDATE",
+        [startYear, departmentCode]
+      );
+    }
+
+    const existingRows = await client.query(
+      "SELECT roll_no FROM " + sourceTable + " WHERE LEFT(UPPER(TRIM(roll_no)), LENGTH($1)) = $1",
+      [prefix]
+    );
+    const highestExisting = existingRows.rows.reduce((highest, row) => {
+      const match = String(row.roll_no || '').trim().toUpperCase().match(
+        new RegExp('^' + prefix + '([0-9]+)$')
+      );
+      if (!match) return highest;
+      const sequence = Number(match[1]);
+      return Number.isSafeInteger(sequence) ? Math.max(highest, sequence) : highest;
+    }, 0);
+    const stored = await client.query(
+      "SELECT last_sequence FROM public.student_roll_number_sequences WHERE academic_year_start=$1 AND department_code=$2",
+      [startYear, departmentCode]
+    );
+    const lastIssued = Number(stored.rows[0]?.last_sequence || 0);
+    // Regular Batch uses successfully saved student records only.
+    // Test Batch retains its existing stored-sequence behaviour.
+    const nextSequence = departmentCode === 'IA'
+      ? highestExisting + 1
+      : Math.max(lastIssued, highestExisting) + 1;
+
+    if (!Number.isSafeInteger(nextSequence) || nextSequence < 1) {
+      throw new Error('Unable to generate a valid roll number sequence.');
+    }
+    if (reserve) {
+      await client.query(
+        "UPDATE public.student_roll_number_sequences SET last_sequence=$3, updated_at=CURRENT_TIMESTAMP WHERE academic_year_start=$1 AND department_code=$2",
+        [startYear, departmentCode, nextSequence]
+      );
+      if (!inTransaction) {
+        await client.query('COMMIT');
+        transactionStarted = false;
+      }
+    }
+    return prefix + String(nextSequence).padStart(3, '0');
+  } catch (error) {
+    if (transactionStarted) {
+      try { await client.query('ROLLBACK'); } catch (_) {}
+    }
+    throw error;
+  } finally {
+    if (client !== db && typeof client.release === 'function') client.release();
+  }
+}
+
+app.get('/api/enquiry/next-roll-number', async (req, res) => {
+  try {
+    const academicYear = String(req.query.academicYear || '').trim();
+    // Preview only. The sequence is reserved when the student is saved.
+    const rollNo = await generateRollNumber(pool, academicYear);
+    return res.json({ roll_no: rollNo });
+  } catch (error) {
+    return res.status(400).json({ error: error.message || 'Unable to generate roll number' });
+  }
 });
-
-/* =========================================================
-	STUDENT FETCH ROUTES
-========================================================= */
 
 app.get('/students/:value', async (req, res) => {
 	const { value } = req.params;
@@ -3591,6 +3730,8 @@ app.post('/students', async (req, res) => {
 			date_of_birth,
 			batch,
 			test_writing_day,
+			mathematics_test_day,
+			physics_test_day,
 			academic_year_from,
 			academic_year_to,
 			parent_name,
@@ -3621,10 +3762,23 @@ app.post('/students', async (req, res) => {
 
 		await client.query('BEGIN');
 
+        let finalRollNo = cleanRollNo;
+        if ((batch || 'Regular Batch') === 'Regular Batch') {
+          if (!academic_year_from || !academic_year_to) {
+            await client.query('ROLLBACK');
+            return res.status(400).json({ error: 'Academic year is required to generate a Regular Batch roll number.' });
+          }
+          finalRollNo = await generateRollNumber(
+            client,
+            `${String(academic_year_from).trim()}-${String(academic_year_to).trim()}`,
+            { reserve: true, inTransaction: true }
+          );
+        }
+
 		if (enquiry_id) {
 			const admissionLock = await client.query(
 				`SELECT id FROM enquiries
-				 WHERE id=$1 AND status IN ('Pending','Admission In Progress') AND admission_token=$2
+				 WHERE id=$1 AND status IN ('Pending','Rejected','Admission In Progress') AND admission_token=$2
 				 FOR UPDATE`,
 				[enquiry_id, String(admission_token || '')]
 			);
@@ -3636,15 +3790,16 @@ app.post('/students', async (req, res) => {
 
 		const duplicateRoll = await client.query(
 			'SELECT 1 FROM students WHERE UPPER(TRIM(roll_no)) = UPPER(TRIM($1)) LIMIT 1',
-			[cleanRollNo]
+			[finalRollNo]
 		);
 		if (duplicateRoll.rows.length > 0) {
 			await client.query('ROLLBACK');
 			return res.status(409).json({ error: 'This roll number already exists. Please enter a different roll number.' });
 		}
 
-		const newRoll = cleanRollNo;
-		const finalPassword = password && String(password).trim() !== '' ? String(password).trim() : newRoll;
+		const newRoll = finalRollNo;
+        const suppliedPassword = String(password || '').trim();
+        const finalPassword = !suppliedPassword || suppliedPassword === cleanRollNo ? newRoll : suppliedPassword;
 
 		await client.query(
 			`
@@ -3660,13 +3815,15 @@ app.post('/students', async (req, res) => {
 			date_of_birth,
 			batch,
 			test_writing_day,
+			mathematics_test_day,
+			physics_test_day,
 			academic_year_from,
 			academic_year_to,
 			parent_name,
 			secondary_contact,
 			reference
 		)
-		VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12,$13,$14,$15,$16)
+		VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12,$13,$14,$15,$16,$17,$18)
 		`,
 			[
 				newRoll,
@@ -3680,6 +3837,8 @@ app.post('/students', async (req, res) => {
 				date_of_birth || null,
 				batch || 'Regular Batch',
 				(batch || 'Regular Batch') === 'Regular Batch' && ['Sunday', 'Monday', 'Tuesday'].includes(test_writing_day) ? test_writing_day : null,
+				(batch || 'Regular Batch') === 'Regular Batch' ? mathematics_test_day || null : null,
+				(batch || 'Regular Batch') === 'Regular Batch' ? physics_test_day || null : null,
 				academic_year_from || null,
 				academic_year_to || null,
 				parent_name || null,
@@ -3731,7 +3890,7 @@ app.post('/students', async (req, res) => {
 			const admitted = await client.query(
 				`UPDATE enquiries
 				 SET status='Admitted', admission_token=NULL, admission_started_at=NULL
-				 WHERE id=$1 AND status IN ('Pending','Admission In Progress') AND admission_token=$2
+				 WHERE id=$1 AND status IN ('Pending','Rejected','Admission In Progress') AND admission_token=$2
 				 RETURNING id`,
 				[enquiry_id, String(admission_token || '')]
 			);
@@ -4801,11 +4960,11 @@ app.post('/enquiries/:id/admission/start', async (req, res) => {
   try {
     const result = await pool.query(
       `UPDATE enquiries
-       SET status='Pending', admission_token=$2, admission_started_at=CURRENT_TIMESTAMP
+       SET admission_token=$2, admission_started_at=CURRENT_TIMESTAMP
        WHERE id=$1
          AND (
            status IS NULL
-           OR status IN ('New', 'Pending', 'Admission In Progress')
+           OR status IN ('New', 'Pending', 'Rejected', 'Admission In Progress')
            OR (
              status='Admitted'
              AND NOT EXISTS (
@@ -4845,8 +5004,8 @@ app.post('/enquiries/:id/admission/cancel', async (req, res) => {
   try {
     const result = await pool.query(
       `UPDATE enquiries
-       SET status='Pending', admission_token=NULL, admission_started_at=NULL
-       WHERE id=$1 AND status IN ('Pending','Admission In Progress')
+       SET admission_token=NULL, admission_started_at=NULL
+       WHERE id=$1 AND status IN ('Pending','Rejected','Admission In Progress')
          AND admission_token=$2
        RETURNING id`,
       [id, token]
@@ -5080,7 +5239,7 @@ app.get('/enquiries', async (req, res) => {
 		// Release abandoned token locks if the browser exit request could not reach the server.
 		await pool.query(`
 			UPDATE enquiries
-			SET status='Pending',
+			SET status=CASE WHEN status='Admission In Progress' THEN 'Pending' ELSE status END,
 				admission_token=NULL,
 				admission_started_at=NULL
 			WHERE (status='Admission In Progress' OR admission_token IS NOT NULL)
@@ -5507,6 +5666,7 @@ app.get('/attendance-students', async (req, res) => {
   }
 
   try {
+    await ensureRecordAuditSchema();
     const dayOfWeek = new Date(date).getDay();
 
     // ==========================
@@ -5524,7 +5684,10 @@ app.get('/attendance-students', async (req, res) => {
           tr.test_code,
           a.status AS attendance_status,
           a.updated_by AS attendance_marked_by,
-          a.marked_at AS attendance_marked_at
+          a.updated_by_name AS attendance_updated_by_name,
+          a.edited_by_name AS attendance_edited_by_name,
+          a.marked_at AS attendance_marked_at,
+          a.edited_at AS attendance_edited_at
         FROM test_registrations tr
         LEFT JOIN attendance a
           ON UPPER(TRIM(a.roll_no)) = UPPER(TRIM(tr.roll_no))
@@ -5579,7 +5742,10 @@ app.get('/attendance-students', async (req, res) => {
           tr.test_code,
           a.status AS attendance_status,
           a.updated_by AS attendance_marked_by,
-          a.marked_at AS attendance_marked_at
+          a.updated_by_name AS attendance_updated_by_name,
+          a.edited_by_name AS attendance_edited_by_name,
+          a.marked_at AS attendance_marked_at,
+          a.edited_at AS attendance_edited_at
         FROM test_registrations tr
         LEFT JOIN attendance a
           ON UPPER(TRIM(a.roll_no)) = UPPER(TRIM(tr.roll_no))
@@ -5623,7 +5789,10 @@ app.get('/attendance-students', async (req, res) => {
         s.reference,
         a.status AS attendance_status,
         a.updated_by AS attendance_marked_by,
-        a.marked_at AS attendance_marked_at
+        a.updated_by_name AS attendance_updated_by_name,
+        a.edited_by_name AS attendance_edited_by_name,
+        a.marked_at AS attendance_marked_at,
+        a.edited_at AS attendance_edited_at
       FROM students s
       INNER JOIN student_subjects ss
         ON UPPER(TRIM(ss.roll_no)) = UPPER(TRIM(s.roll_no))
@@ -6147,6 +6316,164 @@ app.delete('/faculty/device-token', async (req, res) => {
    Completely separate from Regular Student tables.
 ========================================================= */
 
+
+let recordAuditSchemaPromise = null;
+
+async function ensureRecordAuditSchema() {
+  if (!recordAuditSchemaPromise) {
+    recordAuditSchemaPromise = (async () => {
+      await pool.query(`
+        ALTER TABLE marks
+          ADD COLUMN IF NOT EXISTS entered_by VARCHAR(30),
+          ADD COLUMN IF NOT EXISTS entered_by_name VARCHAR(150),
+          ADD COLUMN IF NOT EXISTS entered_at TIMESTAMPTZ,
+          ADD COLUMN IF NOT EXISTS updated_by VARCHAR(30),
+          ADD COLUMN IF NOT EXISTS updated_by_name VARCHAR(150),
+          ADD COLUMN IF NOT EXISTS updated_at TIMESTAMPTZ
+      `);
+      await pool.query(`
+        ALTER TABLE attendance
+          ADD COLUMN IF NOT EXISTS updated_by_name VARCHAR(150),
+          ADD COLUMN IF NOT EXISTS edited_by_name VARCHAR(150)
+      `);
+      await pool.query(`
+        ALTER TABLE test_batch_marks
+          ADD COLUMN IF NOT EXISTS entered_by VARCHAR(30),
+          ADD COLUMN IF NOT EXISTS entered_by_name VARCHAR(150),
+          ADD COLUMN IF NOT EXISTS entered_at TIMESTAMPTZ,
+          ADD COLUMN IF NOT EXISTS updated_by VARCHAR(30),
+          ADD COLUMN IF NOT EXISTS updated_by_name VARCHAR(150)
+      `);
+      await pool.query(`
+        ALTER TABLE test_batch_attendance
+          ADD COLUMN IF NOT EXISTS marked_by_name VARCHAR(150),
+          ADD COLUMN IF NOT EXISTS edited_by_name VARCHAR(150),
+          ADD COLUMN IF NOT EXISTS updated_by_name VARCHAR(150)
+      `);
+      await pool.query(`
+        UPDATE attendance a SET updated_by_name=f.name FROM faculty f WHERE a.updated_by_name IS NULL AND UPPER(TRIM(a.updated_by))=UPPER(TRIM(f.faculty_id))
+      `);
+      await pool.query(`
+        UPDATE attendance a SET edited_by_name=f.name FROM faculty f WHERE a.edited_by_name IS NULL AND UPPER(TRIM(a.edited_by))=UPPER(TRIM(f.faculty_id))
+      `);
+      await pool.query(`
+        UPDATE test_batch_attendance a SET marked_by_name=f.name FROM faculty f WHERE a.marked_by_name IS NULL AND UPPER(TRIM(a.marked_by))=UPPER(TRIM(f.faculty_id))
+      `);
+      await pool.query(`
+        UPDATE test_batch_attendance a SET edited_by_name=f.name FROM faculty f WHERE a.edited_by_name IS NULL AND UPPER(TRIM(a.edited_by))=UPPER(TRIM(f.faculty_id))
+      `);
+      await pool.query(`
+        CREATE TABLE IF NOT EXISTS record_audit_history (
+          id BIGSERIAL PRIMARY KEY,
+          record_type VARCHAR(40) NOT NULL,
+          record_key JSONB NOT NULL,
+          action VARCHAR(10) NOT NULL,
+          old_value JSONB,
+          new_value JSONB NOT NULL,
+          actor_id VARCHAR(30),
+          actor_name VARCHAR(150),
+          changed_at TIMESTAMPTZ NOT NULL DEFAULT CURRENT_TIMESTAMP
+        )
+      `);
+      await pool.query(`
+        CREATE INDEX IF NOT EXISTS idx_record_audit_history_key_time
+        ON record_audit_history(record_type, record_key, changed_at DESC)
+      `);
+      await pool.query(`
+        CREATE OR REPLACE FUNCTION audit_student_record_change()
+        RETURNS TRIGGER AS $audit$
+        DECLARE
+          old_json JSONB;
+          new_json JSONB;
+          actor_id_value TEXT;
+          actor_name_value TEXT;
+          key_json JSONB;
+        BEGIN
+          old_json := CASE WHEN TG_OP = 'INSERT' THEN NULL ELSE to_jsonb(OLD) END;
+          new_json := to_jsonb(NEW);
+          actor_id_value := COALESCE(
+            new_json->>'edited_by', new_json->>'updated_by',
+            new_json->>'entered_by', new_json->>'marked_by',
+            old_json->>'edited_by', old_json->>'updated_by',
+            old_json->>'entered_by', old_json->>'marked_by'
+          );
+          actor_name_value := COALESCE(
+            new_json->>'edited_by_name', new_json->>'updated_by_name',
+            new_json->>'entered_by_name', new_json->>'marked_by_name',
+            old_json->>'edited_by_name', old_json->>'updated_by_name',
+            old_json->>'entered_by_name', old_json->>'marked_by_name'
+          );
+          IF actor_name_value IS NULL AND actor_id_value IS NOT NULL THEN
+            SELECT name INTO actor_name_value
+            FROM faculty
+            WHERE UPPER(TRIM(faculty_id)) = UPPER(TRIM(actor_id_value))
+            LIMIT 1;
+          END IF;
+          IF TG_TABLE_NAME = 'marks' THEN
+            key_json := jsonb_build_object('roll_no',new_json->>'roll_no','test_code',new_json->>'test_code');
+          ELSIF TG_TABLE_NAME = 'test_batch_marks' THEN
+            key_json := jsonb_build_object('roll_no',new_json->>'roll_no','test_code',new_json->>'test_code','subject_name',new_json->>'subject_name');
+          ELSIF TG_TABLE_NAME = 'attendance' THEN
+            key_json := jsonb_build_object('roll_no',new_json->>'roll_no','subject_id',new_json->>'subject_id','attendance_date',new_json->>'attendance_date');
+          ELSE
+            key_json := jsonb_build_object('roll_no',new_json->>'roll_no','attendance_date',new_json->>'attendance_date');
+          END IF;
+          INSERT INTO record_audit_history
+            (record_type,record_key,action,old_value,new_value,actor_id,actor_name,changed_at)
+          VALUES
+            (TG_TABLE_NAME,key_json,TG_OP,old_json,new_json,actor_id_value,actor_name_value,CURRENT_TIMESTAMP);
+          RETURN NEW;
+        END;
+        $audit$ LANGUAGE plpgsql
+      `);
+      for (const tableName of ['marks','attendance','test_batch_marks','test_batch_attendance']) {
+        const triggerName = 'trg_audit_' + tableName;
+        await pool.query('DROP TRIGGER IF EXISTS ' + triggerName + ' ON ' + tableName);
+        await pool.query(
+          'CREATE TRIGGER ' + triggerName +
+          ' AFTER INSERT OR UPDATE ON ' + tableName +
+          ' FOR EACH ROW EXECUTE FUNCTION audit_student_record_change()'
+        );
+      }
+    })().catch((error) => {
+      recordAuditSchemaPromise = null;
+      throw error;
+    });
+  }
+  return recordAuditSchemaPromise;
+}
+
+async function requireRecordAuditActor(req, res, next) {
+  try {
+    await ensureRecordAuditSchema();
+    const candidate = String(
+      req.get('x-admin-id') ||
+      (req.body && req.body.adminId) ||
+      req.query.adminId ||
+      req.get('x-faculty-id') ||
+      (req.body && req.body.facultyId) || req.query.facultyId || ''
+    ).trim().toUpperCase();
+    if (!/^IG\d{3,}$/.test(candidate)) {
+      return res.status(403).json({ error: 'Authorized faculty or admin access required' });
+    }
+    const result = await pool.query(
+      'SELECT faculty_id, name FROM faculty WHERE UPPER(TRIM(faculty_id))=$1 LIMIT 1',
+      [candidate]
+    );
+    if (!result.rows.length) {
+      return res.status(403).json({ error: 'Faculty/admin account not found or not authorized' });
+    }
+    req.recordAuditActor = {
+      id: String(result.rows[0].faculty_id).trim().toUpperCase(),
+      name: String(result.rows[0].name || '').trim()
+    };
+    return next();
+  } catch (error) {
+    console.error('Record audit authorization/schema error:', error);
+    return res.status(500).json({ error: 'Unable to verify record entry permissions' });
+  }
+}
+
 const TEST_BATCH_ADMIN_IDS = new Set(['IG001', 'IG002']);
 
 // Verify an existing IG faculty account for Test Batch operational access.
@@ -6155,12 +6482,14 @@ const TEST_BATCH_ADMIN_IDS = new Set(['IG001', 'IG002']);
 // protected by requireTestBatchAdmin where applicable.
 async function requireTestBatchAttendanceMarksAccess(req, res, next) {
   try {
+    await ensureRecordAuditSchema();
     const candidate = String(
       req.get('x-admin-id') ||
-      req.get('x-faculty-id') ||
+      (req.body && req.body.adminId) ||
       req.query.adminId ||
+      req.get('x-faculty-id') ||
+      (req.body && req.body.facultyId) ||
       req.query.facultyId ||
-      (req.body && (req.body.adminId || req.body.facultyId)) ||
       ''
     ).toUpperCase().trim();
 
@@ -6171,13 +6500,14 @@ async function requireTestBatchAttendanceMarksAccess(req, res, next) {
     }
 
     const result = await pool.query(
-      'SELECT faculty_id FROM faculty WHERE UPPER(TRIM(faculty_id)) = $1 LIMIT 1',
+      'SELECT faculty_id, name FROM faculty WHERE UPPER(TRIM(faculty_id)) = $1 LIMIT 1',
       [candidate]
     );
     if (result.rows.length === 0) {
       return res.status(403).json({ error: 'Faculty account not found or not authorized' });
     }
 
+    req.recordAuditActor = { id: String(result.rows[0].faculty_id).trim().toUpperCase(), name: String(result.rows[0].name || '').trim() };
     // Any existing IG faculty may record attendance/marks. Test Batch
     // administration/configuration routes remain protected by requireTestBatchAdmin.
     req.testBatchFacultyId = candidate;
@@ -6191,6 +6521,7 @@ async function requireTestBatchAttendanceMarksAccess(req, res, next) {
 
 async function requireTestBatchAdmin(req, res, next) {
   try {
+    await ensureRecordAuditSchema();
     const candidate = String(
       req.get('x-admin-id') ||
       req.query.adminId ||
@@ -6203,7 +6534,7 @@ async function requireTestBatchAdmin(req, res, next) {
     }
 
     const result = await pool.query(
-      'SELECT faculty_id FROM faculty WHERE UPPER(TRIM(faculty_id)) = $1 LIMIT 1',
+      'SELECT faculty_id, name FROM faculty WHERE UPPER(TRIM(faculty_id)) = $1 LIMIT 1',
       [candidate]
     );
 
@@ -6212,6 +6543,7 @@ async function requireTestBatchAdmin(req, res, next) {
     }
 
     req.testBatchAdminId = candidate;
+    req.recordAuditActor = { id: String(result.rows[0].faculty_id).trim().toUpperCase(), name: String(result.rows[0].name || '').trim() };
     next();
   } catch (err) {
     console.error('Test Batch admin authorization error:', err);
@@ -6235,6 +6567,21 @@ async function validateTestBatchSeries(seriesId) {
     [Number(seriesId)]
   );
   return result.rows[0] || null;
+}
+
+let testBatchSubjectSeriesSchemaReady;
+async function ensureTestBatchSubjectSeriesSchema() {
+  if (!testBatchSubjectSeriesSchemaReady) {
+    testBatchSubjectSeriesSchemaReady = pool.query(
+      'ALTER TABLE public.test_batch_students ' +
+      'ADD COLUMN IF NOT EXISTS physics_test_series_id INTEGER REFERENCES public.test_series(id), ' +
+      'ADD COLUMN IF NOT EXISTS mathematics_test_series_id INTEGER REFERENCES public.test_series(id)'
+    ).catch((error) => {
+      testBatchSubjectSeriesSchemaReady = null;
+      throw error;
+    });
+  }
+  await testBatchSubjectSeriesSchemaReady;
 }
 
 function validateTestBatchSubjects(subjects) {
@@ -6276,6 +6623,273 @@ function marksComputedFields(row) {
   const percentage = total > 0 ? (Number(raw) / total) * 100 : 0;
   return { ...row, percentage:Number(percentage.toFixed(2)), result_status:percentage >= 40 ? 'Pass' : 'Fail' };
 }
+
+function normalizeSubjectForSubjectTests(value) {
+  const subject = String(value || '').trim().toLowerCase();
+  if (subject === 'both') return 'both';
+  if (subject.includes('math')) return 'mathematics';
+  if (subject.includes('phys')) return 'physics';
+  return subject;
+}
+
+/* =========================================================
+   SUBJECT-BASED TEST BATCH POSTING
+   Uses the additive subject_based_flow columns and registration table.
+========================================================= */
+
+app.get('/test-batch/subject-tests', requireTestBatchAttendanceMarksAccess, async (req, res) => {
+  try {
+    const result = await pool.query(
+      `SELECT t.id, t.test_code, t.subject_name, t.total_marks,
+              t.class_name AS class, t.board, t.portion,
+              t.duration_hours, t.test_date_from, t.test_date_to,
+              t.status, t.created_at, t.updated_at,
+              COUNT(r.id)::INTEGER AS registration_count
+       FROM public.test_batch_tests t
+       LEFT JOIN public.test_batch_test_registrations r
+         ON UPPER(TRIM(r.test_code)) = UPPER(TRIM(t.test_code))
+       WHERE t.subject_based_flow = TRUE
+       GROUP BY t.id
+       ORDER BY t.created_at DESC, t.test_code ASC`
+    );
+    res.json({ tests: result.rows });
+  } catch (error) {
+    console.error('GET /test-batch/subject-tests error:', error);
+    res.status(500).json({ error: 'Unable to load subject-based posted tests.' });
+  }
+});
+
+app.post('/test-batch/subject-tests', requireTestBatchAttendanceMarksAccess, async (req, res) => {
+  try {
+    const body = req.body || {};
+    const testCode = String(body.test_code || '').trim().toUpperCase();
+    const subject = String(body.subject || body.subject_name || '').trim();
+    const className = String(body.class || body.class_name || '').trim();
+    const board = String(body.board || '').trim();
+    const marks = Number(body.total_marks);
+    const hours = Number(body.duration_hours);
+    const portion = String(body.portions ?? body.portion ?? '').trim();
+    const from = body.test_date_from ? String(body.test_date_from).trim() : null;
+    const to = body.test_date_to ? String(body.test_date_to).trim() : null;
+
+    if (!testCode || !['Mathematics', 'Physics'].includes(subject) ||
+        !className || !board || !portion || !Number.isFinite(marks) || marks <= 0 ||
+        !Number.isFinite(hours) || hours <= 0) {
+      return res.status(400).json({
+        error: 'Test code, subject, total marks, class, board, portions and duration in hours are required.'
+      });
+    }
+    if (subject === 'Mathematics') {
+      if (!from || !to || !/^\d{4}-\d{2}-\d{2}$/.test(from) ||
+          !/^\d{4}-\d{2}-\d{2}$/.test(to) || to < from) {
+        return res.status(400).json({ error: 'Mathematics requires a valid date range (from and to).' });
+      }
+    } else if (from || to) {
+      return res.status(400).json({ error: 'Physics does not use a test date range.' });
+    }
+
+    const result = await pool.query(
+      `INSERT INTO public.test_batch_tests
+         (test_code, test_series_id, subject_name, test_date, writing_date,
+          slot_start, slot_end, duration_minutes, total_marks, portion, chapter,
+          application_open_date, application_close_date, writing_close_date,
+          status, created_by, class_name, board, test_date_from, test_date_to,
+          duration_hours, subject_based_flow)
+       VALUES
+         ($1, NULL, $2, NULL, NULL, NULL, NULL, $3, $4, $5, NULL,
+          NULL, NULL, NULL, 'Scheduled', $6, $7, $8, $9, $10, $11, TRUE)
+       RETURNING id, test_code, subject_name, total_marks, class_name AS class,
+                 board, portion, duration_hours, test_date_from, test_date_to,
+                 status, created_at, updated_at`,
+      [testCode, subject, Math.round(hours * 60), marks, portion,
+       req.testBatchAdminId || null, className, board, from, to, hours]
+    );
+    res.status(201).json({ message: 'Test posted successfully.', test: result.rows[0] });
+  } catch (error) {
+    console.error('POST /test-batch/subject-tests error:', error);
+    if (error.code === '23505') {
+      return res.status(409).json({ error: 'This test code already exists. Enter a unique test code.' });
+    }
+    res.status(500).json({ error: 'Unable to post test.', details: error.message });
+  }
+});
+
+app.put('/test-batch/subject-tests/:testCode', requireTestBatchAttendanceMarksAccess, async (req, res) => {
+  try {
+    const oldCode = String(req.params.testCode || '').trim().toUpperCase();
+    const body = req.body || {};
+    const testCode = String(body.test_code || oldCode).trim().toUpperCase();
+    const subject = String(body.subject || body.subject_name || '').trim();
+    const className = String(body.class || body.class_name || '').trim();
+    const board = String(body.board || '').trim();
+    const marks = Number(body.total_marks);
+    const hours = Number(body.duration_hours);
+    const portion = String(body.portions ?? body.portion ?? '').trim();
+    const from = body.test_date_from ? String(body.test_date_from).trim() : null;
+    const to = body.test_date_to ? String(body.test_date_to).trim() : null;
+
+    if (!testCode || !['Mathematics', 'Physics'].includes(subject) ||
+        !className || !board || !portion || !Number.isFinite(marks) || marks <= 0 ||
+        !Number.isFinite(hours) || hours <= 0) {
+      return res.status(400).json({ error: 'Complete all required test details.' });
+    }
+    if (subject === 'Mathematics') {
+      if (!from || !to || !/^\d{4}-\d{2}-\d{2}$/.test(from) ||
+          !/^\d{4}-\d{2}-\d{2}$/.test(to) || to < from) {
+        return res.status(400).json({ error: 'Mathematics requires a valid date range.' });
+      }
+    } else if (from || to) {
+      return res.status(400).json({ error: 'Physics does not use a test date range.' });
+    }
+
+    const result = await pool.query(
+      `UPDATE public.test_batch_tests
+       SET test_code=$1, subject_name=$2, duration_minutes=$3, total_marks=$4,
+           portion=$5, class_name=$6, board=$7, test_date_from=$8,
+           test_date_to=$9, duration_hours=$10, updated_at=CURRENT_TIMESTAMP
+       WHERE UPPER(TRIM(test_code))=UPPER(TRIM($11))
+         AND subject_based_flow=TRUE
+       RETURNING id, test_code, subject_name, total_marks, class_name AS class,
+                 board, portion, duration_hours, test_date_from, test_date_to,
+                 status, created_at, updated_at`,
+      [testCode, subject, Math.round(hours * 60), marks, portion,
+       className, board, from, to, hours, oldCode]
+    );
+    if (!result.rows.length) return res.status(404).json({ error: 'Posted test not found.' });
+    res.json({ message: 'Posted test updated successfully.', test: result.rows[0] });
+  } catch (error) {
+    console.error('PUT /test-batch/subject-tests/:testCode error:', error);
+    if (error.code === '23505') return res.status(409).json({ error: 'Test code already exists.' });
+    res.status(500).json({ error: 'Unable to update posted test.', details: error.message });
+  }
+});
+
+app.get('/test-batch/subject-tests/student/:rollNo', async (req, res) => {
+  try {
+    const rollNo = String(req.params.rollNo || '').trim().toUpperCase();
+    const studentResult = await pool.query(
+      `SELECT s.roll_no, s.class, s.board,
+              COALESCE(STRING_AGG(DISTINCT LOWER(TRIM(sub.subject_name)), ','), '') AS subjects
+       FROM public.students s
+       LEFT JOIN public.student_subjects ss
+         ON UPPER(TRIM(ss.roll_no))=UPPER(TRIM(s.roll_no))
+       LEFT JOIN public.subjects sub ON sub.subject_id=ss.subject_id
+       WHERE UPPER(TRIM(s.roll_no))=UPPER(TRIM($1))
+       GROUP BY s.roll_no, s.class, s.board
+       LIMIT 1`,
+      [rollNo]
+    );
+    if (!studentResult.rows.length) return res.status(404).json({ error: 'Student not found.' });
+    const student = studentResult.rows[0];
+    const subjectList = String(student.subjects || '').split(',').filter(Boolean).map(normalizeSubjectForSubjectTests);
+
+    const testsResult = await pool.query(
+      `SELECT t.id, t.test_code, t.subject_name, t.total_marks,
+              t.class_name AS class, t.board, t.portion, t.duration_hours,
+              t.test_date_from, t.test_date_to, t.status,
+              r.test_date AS registered_test_date,
+              (r.id IS NOT NULL) AS is_registered,
+              ARRAY(
+                SELECT TO_CHAR(r2.test_date, 'YYYY-MM-DD')
+                FROM public.test_batch_test_registrations r2
+                WHERE UPPER(TRIM(r2.roll_no))=UPPER(TRIM($1))
+                ORDER BY r2.test_date
+              ) AS booked_dates
+       FROM public.test_batch_tests t
+       LEFT JOIN public.test_batch_test_registrations r
+         ON UPPER(TRIM(r.roll_no))=UPPER(TRIM($1))
+        AND UPPER(TRIM(r.test_code))=UPPER(TRIM(t.test_code))
+       WHERE t.subject_based_flow=TRUE
+         AND LOWER(TRIM(t.class_name))=LOWER(TRIM($2))
+         AND t.status NOT IN ('Cancelled','Completed','Returned')
+       ORDER BY t.created_at DESC, t.test_code ASC`,
+      [rollNo, String(student.class || '')]
+    );
+
+    const eligible = testsResult.rows.filter(test => {
+      const subject = String(test.subject_name || '').trim().toLowerCase();
+      const boardMatches = normalizeTestBatchBoard(test.board) === normalizeTestBatchBoard(student.board);
+      return boardMatches && (subjectList.includes(subject) || subjectList.includes('both'));
+    });
+    res.json({ tests: eligible.map(test => ({ ...test, new_rule: true })) });
+  } catch (error) {
+    console.error('GET /test-batch/subject-tests/student/:rollNo error:', error);
+    res.status(500).json({ error: 'Unable to load available tests.' });
+  }
+});
+
+app.post('/test-batch/subject-tests/:testCode/register', async (req, res) => {
+  try {
+    const rollNo = String(req.body?.roll_no || '').trim().toUpperCase();
+    const testCode = String(req.params.testCode || '').trim().toUpperCase();
+    const testDate = String(req.body?.test_date || '').trim();
+    if (!rollNo || !/^\d{4}-\d{2}-\d{2}$/.test(testDate)) {
+      return res.status(400).json({ error: 'Roll number and a valid test date are required.' });
+    }
+
+    const studentResult = await pool.query(
+      `SELECT s.roll_no, s.class, s.board,
+              COALESCE(STRING_AGG(DISTINCT LOWER(TRIM(sub.subject_name)), ','), '') AS subjects
+       FROM public.students s
+       LEFT JOIN public.student_subjects ss
+         ON UPPER(TRIM(ss.roll_no))=UPPER(TRIM(s.roll_no))
+       LEFT JOIN public.subjects sub ON sub.subject_id=ss.subject_id
+       WHERE UPPER(TRIM(s.roll_no))=UPPER(TRIM($1))
+       GROUP BY s.roll_no, s.class, s.board
+       LIMIT 1`,
+      [rollNo]
+    );
+    if (!studentResult.rows.length) return res.status(404).json({ error: 'Student not found.' });
+    const student = studentResult.rows[0];
+
+    const testResult = await pool.query(
+      `SELECT test_code, subject_name, class_name, board,
+              test_date_from, test_date_to, status
+       FROM public.test_batch_tests
+       WHERE UPPER(TRIM(test_code))=UPPER(TRIM($1))
+         AND subject_based_flow=TRUE
+       LIMIT 1`,
+      [testCode]
+    );
+    if (!testResult.rows.length) return res.status(404).json({ error: 'Test not found.' });
+    const test = testResult.rows[0];
+
+    if (String(student.class || '').trim().toLowerCase() !== String(test.class_name || '').trim().toLowerCase() ||
+        normalizeTestBatchBoard(student.board) !== normalizeTestBatchBoard(test.board)) {
+      return res.status(403).json({ error: 'This test is not available for your class and board.' });
+    }
+    const studentSubjects = String(student.subjects || '').split(',').filter(Boolean);
+    const subject = String(test.subject_name || '').trim().toLowerCase();
+    if (!studentSubjects.includes(subject) && !studentSubjects.includes('both')) {
+      return res.status(403).json({ error: 'You have not opted for this subject.' });
+    }
+    if (['Cancelled','Completed','Returned'].includes(test.status)) {
+      return res.status(400).json({ error: 'This test is no longer available for registration.' });
+    }
+    if (subject === 'mathematics' &&
+        (!test.test_date_from || !test.test_date_to ||
+         testDate < String(test.test_date_from).slice(0,10) ||
+         testDate > String(test.test_date_to).slice(0,10))) {
+      return res.status(400).json({ error: 'Choose a date within the Mathematics test date range.' });
+    }
+
+    const result = await pool.query(
+      `INSERT INTO public.test_batch_test_registrations (roll_no, test_code, test_date)
+       VALUES ($1, $2, $3)
+       RETURNING id, roll_no, test_code, test_date, registered_at`,
+      [rollNo, test.test_code, testDate]
+    );
+    res.status(201).json({ message: 'Registration completed.', registration: result.rows[0] });
+  } catch (error) {
+    console.error('POST /test-batch/subject-tests/:testCode/register error:', error);
+    if (error.code === '23505') {
+      return res.status(409).json({
+        error: 'You have already registered for a test on this date, or for this test.'
+      });
+    }
+    res.status(500).json({ error: 'Unable to register for this test.', details: error.message });
+  }
+});
 
 app.get('/test-batch/tests', requireTestBatchAttendanceMarksAccess, async (req,res) => {
   try {
@@ -6359,9 +6973,10 @@ app.put('/test-batch/tests/:id', requireTestBatchAttendanceMarksAccess, async (r
 
 app.get('/test-batch/student-tests/:rollNo', async (req,res) => {
   try {
+    await ensureTestBatchSubjectSeriesSchema();
     const rollNo = String(req.params.rollNo || '').trim().toUpperCase();
     const student = await pool.query(
-      'SELECT roll_no,test_series_id,board,class,subjects FROM test_batch_students WHERE UPPER(TRIM(roll_no))=UPPER(TRIM($1)) LIMIT 1',
+      'SELECT roll_no,test_series_id,COALESCE(physics_test_series_id,test_series_id) AS physics_test_series_id,COALESCE(mathematics_test_series_id,test_series_id) AS mathematics_test_series_id,board,class,subjects FROM test_batch_students WHERE UPPER(TRIM(roll_no))=UPPER(TRIM($1)) LIMIT 1',
       [rollNo]
     );
     if (!student.rows.length) return res.status(404).json({error:'Test Batch student not found'});
@@ -6415,13 +7030,16 @@ app.get('/test-batch/student-tests/:rollNo', async (req,res) => {
        JOIN test_series s ON s.id=t.test_series_id
        LEFT JOIN test_batch_registrations r
          ON r.test_code=t.test_code AND UPPER(TRIM(r.roll_no))=UPPER(TRIM($1))
-       WHERE t.test_series_id=$2
+       WHERE t.test_series_id = ANY($2::int[])
          AND t.status IN ('Scheduled','Active','Completed','Returned')
        ORDER BY
          CASE WHEN t.status IN ('Scheduled','Active') THEN 0 ELSE 1 END,
          t.application_open_date ASC,
          t.test_code ASC`,
-      [rollNo, studentRow.test_series_id]
+      [
+        rollNo,
+        [Number(studentRow.physics_test_series_id || studentRow.test_series_id), Number(studentRow.mathematics_test_series_id || studentRow.test_series_id)]
+      ]
     );
 
     const studentBoard = normalizeTestBatchBoard(studentRow.board);
@@ -6438,8 +7056,12 @@ app.get('/test-batch/student-tests/:rollNo', async (req,res) => {
 
       if (!matchesBoardAndClass) return false;
 
-      // Subject eligibility is an additional layer on top of the existing
-      // Test Series + board + class + status rules.
+      const assignedSeriesId = parsed.subject === 'Physics'
+        ? Number(studentRow.physics_test_series_id || studentRow.test_series_id)
+        : Number(studentRow.mathematics_test_series_id || studentRow.test_series_id);
+      if (Number(test.test_series_id) !== assignedSeriesId) return false;
+
+      // Subject eligibility remains unchanged; the selected series is applied per subject.
       return isTestBatchSubjectEligible(studentRow.subjects, parsed.subject);
     });
 
@@ -6451,13 +7073,17 @@ app.get('/test-batch/student-tests/:rollNo', async (req,res) => {
 });
 
 app.post('/test-batch/tests/:testCode/register', async (req,res) => {
+  await ensureTestBatchSubjectSeriesSchema();
+  let client;
+  let transactionStarted = false;
   try {
+    client = await pool.connect();
     const testCode = String(req.params.testCode || '').trim().toUpperCase();
     const rollNo = String(req.body?.roll_no || '').trim().toUpperCase();
     if (!rollNo) return res.status(400).json({error:'Roll number is required'});
 
     const student = await pool.query(
-      'SELECT roll_no,test_series_id,board,class,subjects FROM test_batch_students WHERE UPPER(TRIM(roll_no))=UPPER(TRIM($1)) LIMIT 1',
+      'SELECT roll_no,test_series_id,COALESCE(physics_test_series_id,test_series_id) AS physics_test_series_id,COALESCE(mathematics_test_series_id,test_series_id) AS mathematics_test_series_id,board,class,subjects FROM test_batch_students WHERE UPPER(TRIM(roll_no))=UPPER(TRIM($1)) LIMIT 1',
       [rollNo]
     );
     if (!student.rows.length) return res.status(404).json({error:'Test Batch student not found'});
@@ -6473,13 +7099,16 @@ app.post('/test-batch/tests/:testCode/register', async (req,res) => {
     if (!testResult.rows.length) return res.status(404).json({error:'Test Batch test not found'});
 
     const test = testResult.rows[0];
-    if (Number(test.test_series_id) !== Number(student.rows[0].test_series_id)) {
-      return res.status(403).json({error:'This test is not assigned to the student\'s Test Batch'});
-    }
-
     const parsedTest = parseTestBatchCode(testCode);
     if (!parsedTest) {
       return res.status(400).json({error:'Invalid Test Batch test code format'});
+    }
+
+    const assignedSeriesId = parsedTest.subject === 'Physics'
+      ? Number(student.rows[0].physics_test_series_id || student.rows[0].test_series_id)
+      : Number(student.rows[0].mathematics_test_series_id || student.rows[0].test_series_id);
+    if (Number(test.test_series_id) !== assignedSeriesId) {
+      return res.status(403).json({error:'This test is not assigned to the student\'s subject-specific Test Batch series'});
     }
 
     const studentBoard = normalizeTestBatchBoard(student.rows[0].board);
@@ -6566,7 +7195,38 @@ app.post('/test-batch/tests/:testCode/register', async (req,res) => {
       });
     }
 
-    const registered = await pool.query(
+    // Serialize registrations for this student and writing date across all
+    // API instances. The slot-conflict check and upsert run in the same
+    // transaction, so concurrent Physics/Mathematics requests cannot both win.
+    await client.query('BEGIN');
+    transactionStarted = true;
+    await client.query(
+      'SELECT pg_advisory_xact_lock(hashtextextended($1, 0))',
+      [rollNo + '|' + selectedWritingDate]
+    );
+
+    const conflictingRegistration = await client.query(
+      `SELECT id
+       FROM test_batch_registrations
+       WHERE UPPER(TRIM(roll_no)) = UPPER(TRIM($1))
+         AND writing_date = $2::date
+         AND status = 'Registered'
+         AND slot_start IS NOT NULL
+         AND slot_end IS NOT NULL
+         AND slot_start < $4::time
+         AND slot_end > $3::time
+         AND UPPER(TRIM(test_code)) <> UPPER(TRIM($5))
+       LIMIT 1`,
+      [rollNo, selectedWritingDate, selectedSlotStart, selectedSlotEnd, testCode]
+    );
+
+    if (conflictingRegistration.rows.length > 0) {
+      return res.status(409).json({
+        error: 'You have already registered for a test in this slot.'
+      });
+    }
+
+    const registered = await client.query(
       `INSERT INTO test_batch_registrations
        (test_code,roll_no,writing_date,slot_start,slot_end,status,updated_at)
        VALUES($1,$2,$3,$4,$5,'Registered',CURRENT_TIMESTAMP)
@@ -6580,6 +7240,9 @@ app.post('/test-batch/tests/:testCode/register', async (req,res) => {
        RETURNING *, (xmax = 0) AS is_new_registration`,
       [testCode,rollNo,selectedWritingDate,selectedSlotStart,selectedSlotEnd]
     );
+
+    await client.query('COMMIT');
+    transactionStarted = false;
 
     const registration = registered.rows[0];
 
@@ -6625,10 +7288,19 @@ app.post('/test-batch/tests/:testCode/register', async (req,res) => {
   } catch(err) {
     console.error('POST /test-batch/tests/:testCode/register error:',err);
     res.status(500).json({error:'Failed to register for Test Batch test',details:err.message});
+  } finally {
+    if (client) {
+      if (transactionStarted) {
+        try { await client.query('ROLLBACK'); } catch (rollbackError) {
+          console.error('Test Batch registration rollback failed:', rollbackError);
+        }
+      }
+      client.release();
+    }
   }
 });
 
-app.delete('/test-batch/tests/:id', requireTestBatchAttendanceMarksAccess, async (req,res) => {
+app.delete('/test-batch/tests/:id', requireTestBatchAdmin, async (req,res) => {
   try {
     const result=await pool.query('DELETE FROM test_batch_tests WHERE id=$1 RETURNING id,test_code',[Number(req.params.id)]);
     if(!result.rows.length)return res.status(404).json({error:'Test Batch test not found'});
@@ -6789,7 +7461,7 @@ app.get('/test-batch/tests/:testCode/results', requireTestBatchAttendanceMarksAc
 
     const config = testResult.rows[0];
     const result=await pool.query(
-      'SELECT m.id,m.roll_no,s.name,m.subject_name,m.total_marks,m.marks_obtained,m.comments '+
+      'SELECT m.id,m.roll_no,s.name,m.subject_name,m.total_marks,m.marks_obtained,m.comments,m.entered_by,m.entered_by_name,m.entered_at,m.updated_by,m.updated_by_name,m.updated_at '+
       'FROM test_batch_marks m JOIN test_batch_students s ON s.roll_no=m.roll_no '+
       'WHERE UPPER(TRIM(m.test_code))=UPPER(TRIM($1)) ORDER BY m.roll_no ASC',
       [req.params.testCode]);
@@ -6830,48 +7502,6 @@ app.get('/test-batch/tests/:testCode/results', requireTestBatchAttendanceMarksAc
    Only completed/returned tests are eligible.
    Marks are stored only in test_batch_marks.
 ========================================================= */
-
-app.get('/test-batch/mark-entry/tests', requireTestBatchAttendanceMarksAccess, async (req, res) => {
-  try {
-    const { seriesId, search } = req.query;
-    const values = [];
-    let where = "WHERE t.status IN ('Draft','Scheduled','Active','Completed','Returned')";
-
-    if (seriesId) {
-      values.push(Number(seriesId));
-      where += ' AND t.test_series_id=$' + values.length;
-    }
-
-    if (search) {
-      values.push('%' + String(search).trim() + '%');
-      where += ' AND (t.test_code ILIKE $' + values.length + ' OR t.subject_name ILIKE $' + values.length + ')';
-    }
-
-    const result = await pool.query(
-      `SELECT
-         t.id,t.test_code,t.test_series_id,s.name AS test_series_name,t.subject_name,
-         t.test_date,t.writing_date,t.slot_start,t.slot_end,t.duration_minutes,
-         t.total_marks,t.status,t.marks_entry_status,t.marks_finalized_at,
-         COUNT(r.id) FILTER (WHERE r.status='Registered')::int AS registered_students
-       FROM test_batch_tests t
-       JOIN test_series s ON s.id=t.test_series_id
-       LEFT JOIN test_batch_registrations r
-         ON r.test_code=t.test_code
-       ${where}
-       GROUP BY
-         t.id,t.test_code,t.test_series_id,s.name,t.subject_name,
-         t.test_date,t.writing_date,t.slot_start,t.slot_end,t.duration_minutes,
-         t.total_marks,t.status,t.marks_entry_status,t.marks_finalized_at
-       ORDER BY t.application_open_date DESC,t.test_code ASC`,
-      values
-    );
-
-    res.json({ tests: result.rows });
-  } catch (err) {
-    console.error('GET /test-batch/mark-entry/tests error:', err);
-    res.status(500).json({ error: 'Failed to fetch Test Batch posted tests' });
-  }
-});
 
 app.get('/test-batch/student-status', requireTestBatchAttendanceMarksAccess, async (req, res) => {
   try {
@@ -7063,468 +7693,562 @@ app.get('/test-batch/tests/:testCode/registered-students', requireTestBatchAtten
   }
 });
 
-app.get('/test-batch/mark-entry/series/:seriesId', requireTestBatchAttendanceMarksAccess, async (req, res) => {
+
+function normalizeMarkEntrySubject(value) {
+  const subject = String(value || '').trim().toLowerCase().replace(/[^a-z]/g, '');
+  if (subject === 'mathematics' || subject === 'maths' || subject === 'math') return 'mathematics';
+  if (subject === 'physics' || subject === 'phy') return 'physics';
+  return subject;
+}
+
+async function requireMarksEntryFaculty(req, res, next) {
   try {
-    const seriesId = Number(req.params.seriesId);
-    if (!Number.isInteger(seriesId) || seriesId <= 0) {
-      return res.status(400).json({ error: 'Invalid Test Series' });
+    await ensureRecordAuditSchema();
+    const candidate = String(
+      req.get('x-admin-id') ||
+      (req.body && req.body.adminId) ||
+      req.query.adminId ||
+      req.get('x-faculty-id') ||
+      (req.body && req.body.facultyId) ||
+      req.query.facultyId ||
+      ''
+    ).toUpperCase().trim();
+    if (!/^IG\d{3,}$/.test(candidate)) {
+      return res.status(403).json({ error: 'Faculty access is required to enter marks' });
+    }
+    const result = await pool.query(
+      'SELECT faculty_id, name FROM faculty WHERE UPPER(TRIM(faculty_id))=$1 LIMIT 1',
+      [candidate]
+    );
+    if (!result.rows.length) {
+      return res.status(403).json({ error: 'Faculty account is not authorized' });
+    }
+    req.marksEntryFacultyId = candidate;
+    req.recordAuditActor = { id: String(result.rows[0].faculty_id).trim().toUpperCase(), name: String(result.rows[0].name || '').trim() };
+    next();
+  } catch (error) {
+    console.error('Marks-entry faculty authorization failed:', error);
+    res.status(500).json({ error: 'Could not verify faculty access' });
+  }
+}
+
+function validateMarkEntryTestCode(code) {
+  const rawCode = String(code || '').trim().toUpperCase();
+  if (!rawCode || /\s/.test(rawCode)) return null;
+  const parsed = parseRegularTestCode(rawCode);
+  if (!parsed || parsed.attempt !== null) return null;
+  if (!String(parsed.chapter || '').trim() ||
+      !Number.isInteger(parsed.totalMarks) || parsed.totalMarks < 1 || parsed.totalMarks > 999) {
+    return null;
+  }
+  return parsed;
+}
+
+function markEntryBoardSql(column) {
+  const raw = "REGEXP_REPLACE(LOWER(COALESCE(" + column + ",'')), '[^a-z]', '', 'g')";
+  return "(CASE WHEN " + raw + " IN ('s','state','stateboard') THEN 'stateboard' " +
+    "WHEN " + raw + " IN ('c','cbse') THEN 'cbse' " +
+    "WHEN " + raw + " IN ('i','isc','icse') THEN 'isc' ELSE " + raw + " END)";
+}
+
+async function regularMarkEntryStudents(db, parsed, subjectId) {
+  const result = await db.query(
+    "SELECT DISTINCT s.roll_no, s.name, TRIM(s.class) AS class, TRIM(s.board) AS board " +
+    "FROM students s JOIN student_subjects ss ON UPPER(TRIM(ss.roll_no))=UPPER(TRIM(s.roll_no)) " +
+    "WHERE REGEXP_REPLACE(COALESCE(s.class,''), '[^0-9]', '', 'g')=$1 " +
+    "AND " + markEntryBoardSql('s.board') + "=$2 " +
+    "AND ss.subject_id=$3 " +
+    "ORDER BY s.roll_no ASC",
+    [parsed.className, normalizeTestBatchBoard(parsed.board), Number(subjectId)]
+  );
+  return result.rows;
+}
+
+async function regularMarkEntrySubjectId(db, parsed) {
+  const aliases = parsed.subjectCode === 'M'
+    ? ['mathematics', 'maths', 'math']
+    : ['physics', 'phy'];
+  const result = await db.query(
+    'SELECT subject_id FROM subjects WHERE LOWER(TRIM(subject_name))=ANY($1::text[]) LIMIT 1',
+    [aliases]
+  );
+  return result.rows.length ? Number(result.rows[0].subject_id) : null;
+}
+
+app.get('/regular-mark-entry/:testCode', requireMarksEntryFaculty, async (req, res) => {
+  try {
+    const code = String(req.params.testCode || '').trim().toUpperCase();
+    const parsed = validateMarkEntryTestCode(code);
+    if (!parsed) return res.status(400).json({ error: 'Invalid test code format or test details' });
+
+    const existingTestResult = await pool.query(
+      "SELECT test_date,total_marks,chapter,portion,class,board FROM tests WHERE UPPER(TRIM(test_code))=$1 LIMIT 1",
+      [parsed.canonicalCode]
+    );
+    const existingMarksResult = await pool.query(
+      "SELECT roll_no,marks_obtained,comments,total_marks,entered_by_name,entered_at,updated_by_name,updated_at FROM marks WHERE UPPER(TRIM(test_code))=$1 ORDER BY roll_no ASC",
+      [parsed.canonicalCode]
+    );
+
+    const subjectId = await regularMarkEntrySubjectId(pool, parsed);
+    if (!subjectId) return res.status(400).json({ error: 'The subject is not configured in the database' });
+
+    const students = await regularMarkEntryStudents(pool, parsed, subjectId);
+    if (!students.length) {
+      return res.status(404).json({ error: 'No eligible students found for this test code' });
     }
 
-    const seriesResult = await pool.query(
-      `SELECT id, name
-       FROM test_series
-       WHERE id=$1
-       LIMIT 1`,
-      [seriesId]
-    );
-
-    if (seriesResult.rows.length === 0) {
-      return res.status(404).json({ error: 'Test Series not found' });
-    }
-
-    const testsResult = await pool.query(
-      `SELECT
-         t.id, t.test_code, t.test_series_id,
-         s.name AS test_series_name,
-         t.subject_name, t.duration_minutes, t.total_marks, t.status
-       FROM test_batch_tests t
-       JOIN test_series s ON s.id=t.test_series_id
-       WHERE t.test_series_id=$1
-         AND t.status <> 'Cancelled'
-       ORDER BY t.created_at DESC, t.id DESC`,
-      [seriesId]
-    );
-
-    const studentsResult = await pool.query(
-      `SELECT DISTINCT
-         s.roll_no,
-         s.name,
-         s.class,
-         s.board,
-         s.test_series_id
-       FROM test_batch_students s
-       JOIN test_batch_registrations r
-         ON UPPER(TRIM(r.roll_no))=UPPER(TRIM(s.roll_no))
-       WHERE s.test_series_id=$1
-         AND r.status='Registered'
-       ORDER BY s.roll_no ASC`,
-      [seriesId]
-    );
-
+    const savedTest = existingTestResult.rows[0] || {};
     res.json({
-      series: seriesResult.rows[0],
-      tests: testsResult.rows,
-      students: studentsResult.rows
+      test: {
+        test_code: parsed.canonicalCode,
+        board: savedTest.board || parsed.board,
+        class: savedTest.class || parsed.className,
+        subject: parsed.subjectName,
+        subject_id: subjectId,
+        total_marks: Number(savedTest.total_marks || parsed.totalMarks),
+        chapter: savedTest.chapter || parsed.chapter,
+        portion: savedTest.portion || '',
+        test_date: savedTest.test_date || null
+      },
+      students,
+      marks: existingMarksResult.rows
     });
-  } catch (err) {
-    console.error('GET /test-batch/mark-entry/series/:seriesId error:', err);
-    res.status(500).json({ error: 'Failed to load Test Batch students for Test Series' });
+  } catch (error) {
+    console.error('GET /regular-mark-entry/:testCode failed:', error);
+    res.status(500).json({ error: 'Could not load students and saved marks for this test code' });
+  }
+});
+
+app.post('/regular-mark-entry/submit', requireMarksEntryFaculty, async (req, res) => {
+  const client = await pool.connect();
+  try {
+    const code = String((req.body && req.body.testCode) || '').trim().toUpperCase();
+    const parsed = validateMarkEntryTestCode(code);
+    if (!parsed) return res.status(400).json({ error: 'Invalid test code format or test details' });
+    const records = req.body && req.body.records;
+    const chapterValue = String((req.body && req.body.chapter) || '').trim();
+    const portionValue = String((req.body && req.body.portion) || '').trim();
+    if (!Array.isArray(records) || records.length === 0) {
+      return res.status(400).json({ error: 'Marks are required for every student' });
+    }
+
+    const subjectId = await regularMarkEntrySubjectId(client, parsed);
+    if (!subjectId) return res.status(400).json({ error: 'The subject is not configured in the database' });
+
+    await client.query('BEGIN');
+    const existingTestResult = await client.query(
+      "SELECT test_code,test_date,total_marks,subject_id FROM tests WHERE UPPER(TRIM(test_code))=$1 FOR UPDATE",
+      [parsed.canonicalCode]
+    );
+    const existingMarksResult = await client.query(
+      "SELECT roll_no,marks_obtained,total_marks FROM marks WHERE UPPER(TRIM(test_code))=$1 FOR UPDATE",
+      [parsed.canonicalCode]
+    );
+    const existingMarks = existingMarksResult.rows;
+    const isMarksAdmin = ['IG001', 'IG002'].includes(String(req.marksEntryFacultyId || '').trim().toUpperCase());
+    if (existingMarks.length && !isMarksAdmin) {
+      throw Object.assign(new Error('Saved marks exist for this test. Faculty must request admin edit approval.'), { statusCode: 403 });
+    }
+
+    // When an admin is correcting existing marks, chapter/portion are optional:
+    // retain the test's saved metadata instead of blocking a marks-only update.
+    const chapterForTest = chapterValue || (existingMarks.length && isMarksAdmin ? '' : parsed.chapter);
+    const chapterIsCombined = String(chapterForTest || '').toLowerCase() === 'combined';
+    const chapterIsNumber = /^\d+$/.test(String(chapterForTest || '')) && Number(chapterForTest) > 0;
+    if (!(existingMarks.length && isMarksAdmin)) {
+      if (!chapterIsCombined && !chapterIsNumber) {
+        throw Object.assign(new Error('Chapter must be a number or combined'), { statusCode: 400 });
+      }
+      if (!portionValue) {
+        throw Object.assign(new Error('Portions are required'), { statusCode: 400 });
+      }
+    } else if (chapterValue && !chapterIsCombined && !chapterIsNumber) {
+      throw Object.assign(new Error('Chapter must be a number or combined'), { statusCode: 400 });
+    }
+    const normalizedChapterForTest = chapterIsCombined ? 'combined' : chapterForTest;
+
+    const students = await regularMarkEntryStudents(client, parsed, subjectId);
+    if (!students.length) {
+      throw Object.assign(new Error('No eligible students found for this test code'), { statusCode: 404 });
+    }
+
+    const eligibleByRoll = new Map(students.map((student) => [String(student.roll_no).trim().toUpperCase(), student]));
+    const recordByRoll = new Map();
+    for (const record of records) {
+      const roll = String((record && record.roll_no) || '').trim().toUpperCase();
+      if (!roll || recordByRoll.has(roll)) {
+        throw Object.assign(new Error('Marks contain a missing or repeated student'), { statusCode: 400 });
+      }
+      if (!eligibleByRoll.has(roll)) {
+        throw Object.assign(new Error('Marks include a student who is not eligible for this test'), { statusCode: 400 });
+      }
+      recordByRoll.set(roll, String(record.marks == null ? '' : record.marks).trim().toUpperCase());
+    }
+    // A filtered mobile submission may intentionally contain only the students
+    // currently visible after search and academic-year filtering. Validate each
+    // submitted student against the eligible roster, but do not require hidden
+    // students to be included.
+    if (recordByRoll.size === 0) {
+      throw Object.assign(new Error('Marks are required for at least one eligible student'), { statusCode: 400 });
+    }
+
+    const submittedStudents = students.filter((student) =>
+      recordByRoll.has(String(student.roll_no).trim().toUpperCase())
+    );
+    const className = students[0].class;
+    const board = students[0].board;
+    if (existingTestResult.rows.length) {
+      await client.query(
+        "UPDATE tests SET test_date=COALESCE($1::date,test_date),subject_id=$2,total_marks=$3," +
+        "portion=COALESCE(NULLIF($4,''),portion),chapter=COALESCE(NULLIF($5,''),chapter),class=COALESCE(class,$6),board=COALESCE(board,$7) " +
+        "WHERE UPPER(TRIM(test_code))=$8",
+        [req.body.testDate || null,subjectId,parsed.totalMarks,portionValue,normalizedChapterForTest,className,board,parsed.canonicalCode]
+      );
+    } else {
+      await client.query(
+        'INSERT INTO tests (test_code,test_date,subject_id,total_marks,portion,chapter,class,board,created_by) ' +
+        'VALUES ($1,COALESCE($2::date,CURRENT_DATE),$3,$4,$5,$6,$7,$8,$9)',
+        [
+          parsed.canonicalCode,
+          req.body.testDate || null,
+          subjectId,
+          parsed.totalMarks,
+          portionValue,
+          normalizedChapterForTest,
+          className,
+          board,
+          req.marksEntryFacultyId
+        ]
+      );
+    }
+
+    const queuedGroups = new Map();
+    for (const student of submittedStudents) {
+      const marks = recordByRoll.get(String(student.roll_no).trim().toUpperCase());
+      if (marks !== 'A') {
+        const number = Number(marks);
+        if (!/^\d+$/.test(marks) || !Number.isInteger(number) || number < 0 ||
+            number > 100000 || number > parsed.totalMarks) {
+          throw Object.assign(new Error('One or more marks are outside the allowed range'), { statusCode: 400 });
+        }
+      }
+      const updatedMark = await client.query(
+        'UPDATE marks SET student_name=$1,marks_obtained=$2,comments=$3,total_marks=$4,updated_by=$7,updated_by_name=$8,updated_at=CURRENT_TIMESTAMP ' +
+        'WHERE UPPER(TRIM(roll_no))=UPPER(TRIM($5)) AND UPPER(TRIM(test_code))=UPPER(TRIM($6))',
+        [student.name,marks,marks === 'A' ? 'Absent' : null,parsed.totalMarks,student.roll_no,parsed.canonicalCode,req.recordAuditActor.id,req.recordAuditActor.name]
+      );
+      if (!updatedMark.rowCount) {
+        await client.query(
+          'INSERT INTO marks (roll_no,student_name,test_code,marks_obtained,comments,total_marks,entered_by,entered_by_name,entered_at,updated_by,updated_by_name,updated_at) ' +
+          'VALUES ($1,$2,$3,$4,$5,$6,$7,$8,CURRENT_TIMESTAMP,$7,$8,CURRENT_TIMESTAMP)',
+          [student.roll_no,student.name,parsed.canonicalCode,marks,marks === 'A' ? 'Absent' : null,parsed.totalMarks,req.recordAuditActor.id,req.recordAuditActor.name]
+        );
+      }
+      await client.query(
+        "DELETE FROM student_notifications WHERE UPPER(TRIM(roll_no))=UPPER(TRIM($1)) AND module_name='marks'",
+        [student.roll_no]
+      );
+      await client.query(
+        "INSERT INTO student_notifications (roll_no,module_name,message,is_read) VALUES ($1,'marks','New marks have been uploaded',FALSE)",
+        [student.roll_no]
+      );
+      const eventKey = makeEventKey('marks', parsed.canonicalCode, student.class, student.board);
+      queuedGroups.set(eventKey, {
+        eventKey,
+        moduleName: 'marks',
+        className: student.class,
+        board: student.board,
+        subjectId: subjectId,
+        title: 'Marks posted',
+        message: 'Marks for ' + parsed.canonicalCode + ' have been posted',
+        payload: { test_code: parsed.canonicalCode, total_marks: parsed.totalMarks }
+      });
+    }
+
+    for (const event of queuedGroups.values()) {
+      await queueNotificationEvent(client, event);
+    }
+    await client.query('COMMIT');
+    res.status(existingMarks.length ? 200 : 201).json({ message: existingMarks.length ? 'Marks updated successfully' : 'Marks saved successfully' });
+  } catch (error) {
+    await client.query('ROLLBACK');
+    console.error('POST /regular-mark-entry/submit failed:', error);
+    res.status(error.statusCode || 500).json({
+      error: error.statusCode ? error.message : 'Could not save marks. Please try again.'
+    });
+  } finally {
+    client.release();
+  }
+});
+
+app.get('/test-batch/mark-entry/options', requireTestBatchAttendanceMarksAccess, async (req, res) => {
+  try {
+    const [boardResult, classResult] = await Promise.all([
+      pool.query(
+        "SELECT DISTINCT TRIM(board) AS board FROM test_batch_students " +
+        "WHERE board IS NOT NULL AND TRIM(board) <> '' ORDER BY TRIM(board) ASC"
+      ),
+      pool.query(
+        "SELECT DISTINCT REGEXP_REPLACE(TRIM(class),'[^0-9]','','g') AS class FROM test_batch_students " +
+        "WHERE class IS NOT NULL AND TRIM(class) <> '' " +
+        "AND REGEXP_REPLACE(TRIM(class),'[^0-9]','','g') <> '' " +
+        "ORDER BY REGEXP_REPLACE(TRIM(class),'[^0-9]','','g') ASC"
+      )
+    ]);
+    const boardMap = new Map();
+    for (const row of boardResult.rows) {
+      const raw = String(row.board || '').trim();
+      const normalized = normalizeTestBatchBoard(raw);
+      const code = normalized === 'stateboard' ? 'S' : normalized === 'cbse' ? 'C' : normalized === 'isc' ? 'I' : raw.toUpperCase();
+      if (!boardMap.has(code)) {
+        const name = normalized === 'stateboard' ? 'State Board' : normalized === 'cbse' ? 'CBSE' : normalized === 'isc' ? 'ISC' : raw;
+        boardMap.set(code, { code, name });
+      }
+    }
+    res.json({
+      boards: Array.from(boardMap.values()),
+      classes: classResult.rows.map((row) => String(row.class || '').trim()).filter(Boolean)
+    });
+  } catch (error) {
+    console.error('GET Test Batch mark-entry options failed:', error);
+    res.status(500).json({ error: 'Could not load class and board options' });
+  }
+});
+
+app.get('/test-batch/mark-entry/subjects', requireTestBatchAttendanceMarksAccess, async (req, res) => {
+  try {
+    const result = await pool.query(
+      "SELECT DISTINCT TRIM(subject_name) AS subject_name FROM test_batch_tests " +
+      "WHERE status NOT IN ('Draft','Cancelled') AND " +
+      "(manual_mark_entry_enabled=TRUE OR EXISTS (SELECT 1 FROM test_batch_marks m " +
+      "WHERE UPPER(TRIM(m.test_code))=UPPER(TRIM(test_batch_tests.test_code)))) " +
+      "ORDER BY TRIM(subject_name) ASC"
+    );
+    res.json({ subjects: result.rows });
+  } catch (error) {
+    console.error('GET Test Batch mark-entry subjects failed:', error);
+    res.status(500).json({ error: 'Could not load available subjects' });
+  }
+});
+
+app.get('/test-batch/mark-entry/tests', requireTestBatchAttendanceMarksAccess, async (req, res) => {
+  try {
+    const subject = String(req.query.subject || '').trim();
+    if (!subject) return res.status(400).json({ error: 'Choose a subject first' });
+    const result = await pool.query(
+      "SELECT t.test_code,t.subject_name,t.test_series_id,ts.name AS test_series_name,t.total_marks," +
+      "t.status,t.marks_entry_status,t.manual_mark_entry_enabled " +
+      "FROM test_batch_tests t JOIN test_series ts ON ts.id=t.test_series_id " +
+      "WHERE LOWER(TRIM(t.subject_name))=LOWER(TRIM($1)) " +
+      "AND t.status NOT IN ('Draft','Cancelled') AND " +
+      "(t.manual_mark_entry_enabled=TRUE OR EXISTS (SELECT 1 FROM test_batch_marks m WHERE UPPER(TRIM(m.test_code))=UPPER(TRIM(t.test_code)))) " +
+      "AND (EXISTS (SELECT 1 FROM test_batch_registrations r WHERE r.test_code=t.test_code AND r.status='Registered') " +
+      "OR EXISTS (SELECT 1 FROM test_batch_marks m WHERE UPPER(TRIM(m.test_code))=UPPER(TRIM(t.test_code)))) " +
+      "ORDER BY t.test_code ASC",
+      [subject]
+    );
+    const tests = result.rows.map((test) => {
+      const parsed = parseTestBatchCode(test.test_code);
+      return parsed ? Object.assign({}, test, { class: String(Number(parsed.className)), board: parsed.board }) : null;
+    }).filter(Boolean).filter((test) =>
+      normalizeMarkEntrySubject(test.subject_name) === normalizeMarkEntrySubject(parseTestBatchCode(test.test_code).subject)
+    );
+    res.json({ tests });
+  } catch (error) {
+    console.error('GET Test Batch mark-entry tests failed:', error);
+    res.status(500).json({ error: 'Could not load tests for the selected subject' });
   }
 });
 
 app.get('/test-batch/tests/:testCode/mark-entry', requireTestBatchAttendanceMarksAccess, async (req, res) => {
   try {
     const code = String(req.params.testCode || '').trim().toUpperCase();
-
     const testResult = await pool.query(
-      `SELECT
-         t.id,t.test_code,t.test_series_id,s.name AS test_series_name,
-         t.subject_name,t.test_date,t.writing_date,t.slot_start,t.slot_end,
-         t.duration_minutes,t.total_marks,t.status,t.marks_entry_status,
-         t.marks_finalized_at,t.manual_mark_entry_enabled,
-         t.lock_marks_after_final_submission
-       FROM test_batch_tests t
-       JOIN test_series s ON s.id=t.test_series_id
-       WHERE UPPER(TRIM(t.test_code))=UPPER(TRIM($1))
-       LIMIT 1`,
+      "SELECT t.*,ts.name AS test_series_name FROM test_batch_tests t " +
+      "JOIN test_series ts ON ts.id=t.test_series_id WHERE UPPER(TRIM(t.test_code))=$1 LIMIT 1",
       [code]
     );
-
-    if (testResult.rows.length === 0) {
-      return res.status(404).json({ error: 'Test Batch test not found' });
-    }
-
+    if (!testResult.rows.length) return res.status(404).json({ error: 'Test not found' });
     const test = testResult.rows[0];
-
-    if (!['Draft','Scheduled','Active','Completed','Returned'].includes(test.status)) {
-      return res.status(400).json({
-        error: 'This Test Batch test is not available for mark entry'
-      });
+    const parsed = parseTestBatchCode(test.test_code);
+    if (!parsed || normalizeMarkEntrySubject(parsed.subject) !== normalizeMarkEntrySubject(test.subject_name) ||
+        Number(parsed.totalMarks) !== Number(test.total_marks)) {
+      return res.status(400).json({ error: 'Test code details do not match the posted test' });
     }
-
+    const existingMarksResult = await pool.query(
+      "SELECT roll_no,marks_obtained,comments,total_marks FROM test_batch_marks " +
+      "WHERE UPPER(TRIM(test_code))=$1 AND LOWER(TRIM(subject_name))=LOWER(TRIM($2)) ORDER BY roll_no ASC",
+      [code,test.subject_name]
+    );
+    const existingMarks = existingMarksResult.rows;
+    if ((!test.manual_mark_entry_enabled && !existingMarks.length) || ['Draft','Cancelled'].includes(test.status)) {
+      return res.status(409).json({ error: 'Marks are not available for entry for this test' });
+    }
+    const aliases = normalizeMarkEntrySubject(test.subject_name) === 'mathematics'
+      ? ['mathematics','maths','math','both']
+      : ['physics','phy','both'];
     const studentsResult = await pool.query(
-      `SELECT
-         s.roll_no,
-         s.name,
-         s.class,
-         s.academic_year_from,
-         s.academic_year_to,
-         s.test_series_id,
-         r.writing_date AS registered_writing_date,
-         r.slot_start AS registered_slot_start,
-         r.slot_end AS registered_slot_end,
-         r.status AS registration_status,
-         a.status AS attendance_status,
-         COALESCE(m.marks_obtained, '') AS marks_obtained,
-         COALESCE(m.comments, '') AS remarks,
-         m.updated_at AS marks_updated_at
-       FROM test_batch_students s
-       JOIN test_batch_registrations r
-         ON r.test_code=$1
-        AND UPPER(TRIM(r.roll_no))=UPPER(TRIM(s.roll_no))
-       LEFT JOIN test_batch_attendance a
-         ON a.roll_no=s.roll_no
-        AND a.attendance_date=r.writing_date
-       LEFT JOIN test_batch_marks m
-         ON m.roll_no=s.roll_no
-        AND UPPER(TRIM(m.test_code))=UPPER(TRIM($1))
-        AND UPPER(TRIM(m.subject_name))=UPPER(TRIM($2))
-       WHERE s.test_series_id=$3
-         AND (
-           LOWER(TRIM(s.subjects))='both'
-           OR LOWER(TRIM(s.subjects))=LOWER(TRIM($2))
-         )
-       ORDER BY s.roll_no ASC`,
-      [code, test.subject_name, test.test_series_id]
+      "SELECT DISTINCT s.roll_no,s.name,TRIM(s.class) AS class,TRIM(s.board) AS board " +
+      "FROM test_batch_registrations r JOIN test_batch_students s ON UPPER(TRIM(s.roll_no))=UPPER(TRIM(r.roll_no)) " +
+      "JOIN test_batch_tests t ON t.test_code=r.test_code " +
+      "WHERE UPPER(TRIM(r.test_code))=$1 " +
+      "AND (r.status='Registered' OR EXISTS (SELECT 1 FROM test_batch_marks m " +
+      "WHERE UPPER(TRIM(m.test_code))=$1 AND UPPER(TRIM(m.roll_no))=UPPER(TRIM(s.roll_no)) " +
+      "AND LOWER(TRIM(m.subject_name))=LOWER(TRIM(t.subject_name)))) " +
+      "AND s.test_series_id=t.test_series_id " +
+      "AND LOWER(TRIM(COALESCE(s.subjects,'')))=ANY($2::text[]) " +
+      "AND REGEXP_REPLACE(COALESCE(s.class,''),'[^0-9]','','g')=$3 " +
+      "AND " + markEntryBoardSql('s.board') + "=$4 " +
+      "ORDER BY s.roll_no ASC",
+      [code, aliases, String(Number(parsed.className)), normalizeTestBatchBoard(parsed.board)]
     );
-
-    res.json({ test, students: studentsResult.rows });
-  } catch (err) {
-    console.error('GET /test-batch/tests/:testCode/mark-entry error:', err);
-    res.status(500).json({ error: 'Failed to load Test Batch mark entry' });
-  }
-});
-
-app.post('/test-batch/tests/:testCode/marks/edit', requireTestBatchAttendanceMarksAccess, async (req, res) => {
-  try {
-    const code = String(req.params.testCode || '').trim().toUpperCase();
-
-    const result = await pool.query(
-      `UPDATE test_batch_tests
-       SET marks_entry_status='Draft',
-           marks_finalized_at=NULL,
-           marks_finalized_by=NULL,
-           updated_at=CURRENT_TIMESTAMP
-       WHERE UPPER(TRIM(test_code))=UPPER(TRIM($1))
-       RETURNING test_code,marks_entry_status`,
-      [code]
-    );
-
-    if (result.rows.length === 0) {
-      return res.status(404).json({ error: 'Test Batch test not found' });
-    }
-
+    if (!studentsResult.rows.length) return res.status(404).json({ error: 'No registered students found for this test' });
     res.json({
-      message: 'Marks unlocked for editing',
-      marks_entry_status: result.rows[0].marks_entry_status
+      test: {
+        test_code: test.test_code,
+        test_series_id: test.test_series_id,
+        test_series_name: test.test_series_name,
+        subject_name: test.subject_name,
+        total_marks: Number(test.total_marks),
+        class: String(Number(parsed.className)),
+        board: parsed.board,
+        marks_entry_status: test.marks_entry_status,
+        test_date: test.test_date || test.writing_close_date || null
+      },
+      students: studentsResult.rows,
+      marks: existingMarks
     });
-  } catch (err) {
-    console.error('POST /test-batch/tests/:testCode/marks/edit error:', err);
-    res.status(400).json({ error: err.message || 'Failed to unlock marks for editing' });
+  } catch (error) {
+    console.error('GET Test Batch mark-entry students failed:', error);
+    res.status(500).json({ error: 'Could not load registered students for marks entry' });
   }
 });
 
-app.post('/test-batch/tests/:testCode/marks', requireTestBatchAttendanceMarksAccess, async (req, res) => {
+app.post('/test-batch/tests/:testCode/marks/submit', requireTestBatchAttendanceMarksAccess, async (req, res) => {
   const client = await pool.connect();
-
   try {
     const code = String(req.params.testCode || '').trim().toUpperCase();
-    const records = Array.isArray(req.body?.records) ? req.body.records : [];
-    const writingDate = String(req.body?.writing_date || '').trim();
-    if (!/^\d{4}-\d{2}-\d{2}$/.test(writingDate)) {
-      return res.status(400).json({ error: 'A valid writing_date is required' });
-    }
-
-    if (records.length === 0) {
-      return res.status(400).json({ error: 'At least one mark record is required' });
-    }
-
-    const testResult = await client.query(
-      `SELECT id,test_code,test_series_id,subject_name,total_marks,status,
-              marks_entry_status,manual_mark_entry_enabled,lock_marks_after_final_submission
-       FROM test_batch_tests
-       WHERE UPPER(TRIM(test_code))=UPPER(TRIM($1))
-       LIMIT 1`,
-      [code]
-    );
-
-    if (testResult.rows.length === 0) {
-      return res.status(404).json({ error: 'Test Batch test not found' });
-    }
-
-    const test = testResult.rows[0];
-
-    if (!['Scheduled', 'Active', 'Completed', 'Returned'].includes(test.status)) {
-      return res.status(400).json({ error: 'Only posted Test Batch tests can receive marks' });
-    }
-
-    if (test.manual_mark_entry_enabled === false) {
-      return res.status(400).json({
-        error: 'Manual mark entry is disabled for this Test Batch test. Use the configured bulk-upload workflow.'
-      });
-    }
-
-    if (test.marks_entry_status === 'Finalized' && test.lock_marks_after_final_submission !== false) {
-      return res.status(400).json({ error: 'Marks for this test have already been finalized and are locked' });
+    const records = req.body && req.body.records;
+    if (!Array.isArray(records) || records.length === 0) {
+      return res.status(400).json({ error: 'Enter marks for at least one registered student' });
     }
 
     await client.query('BEGIN');
+    const testResult = await client.query(
+      'SELECT t.*,ts.name AS test_series_name FROM test_batch_tests t ' +
+      'JOIN test_series ts ON ts.id=t.test_series_id WHERE UPPER(TRIM(t.test_code))=$1 FOR UPDATE',
+      [code]
+    );
+    if (!testResult.rows.length) throw Object.assign(new Error('Test not found'), { statusCode: 404 });
+    const test = testResult.rows[0];
+    const parsed = parseTestBatchCode(test.test_code);
+    if (!parsed || normalizeMarkEntrySubject(parsed.subject) !== normalizeMarkEntrySubject(test.subject_name) ||
+        Number(parsed.totalMarks) !== Number(test.total_marks)) {
+      throw Object.assign(new Error('Test code details do not match the posted test'), { statusCode: 400 });
+    }
 
+    const isMarksAdmin = ['IG001','IG002'].includes(String(req.testBatchFacultyId || '').trim().toUpperCase());
+    if (['Draft','Cancelled'].includes(test.status) || (!test.manual_mark_entry_enabled && !isMarksAdmin)) {
+      throw Object.assign(new Error('Marks are not available for entry'), { statusCode: 409 });
+    }
+    if (test.marks_entry_status === 'Finalized' && !isMarksAdmin) {
+      throw Object.assign(new Error('Marks have already been finalized; request edit approval'), { statusCode: 409 });
+    }
+
+    const aliases = normalizeMarkEntrySubject(test.subject_name) === 'mathematics'
+      ? ['mathematics','maths','math','both']
+      : ['physics','phy','both'];
+    const studentsResult = await client.query(
+      "SELECT DISTINCT s.roll_no,s.name,TRIM(s.class) AS class,TRIM(s.board) AS board " +
+      "FROM test_batch_registrations r JOIN test_batch_students s ON UPPER(TRIM(s.roll_no))=UPPER(TRIM(r.roll_no)) " +
+      "WHERE UPPER(TRIM(r.test_code))=$1 AND (r.status='Registered' OR EXISTS (" +
+      "SELECT 1 FROM test_batch_marks m WHERE UPPER(TRIM(m.test_code))=$1 " +
+      "AND UPPER(TRIM(m.roll_no))=UPPER(TRIM(s.roll_no)) " +
+      "AND LOWER(TRIM(m.subject_name))=LOWER(TRIM($6)))) " +
+      "AND s.test_series_id=$2 " +
+      "AND LOWER(TRIM(COALESCE(s.subjects,'')))=ANY($3::text[]) " +
+      "AND REGEXP_REPLACE(COALESCE(s.class,''),'[^0-9]','','g')=$4 " +
+      "AND " + markEntryBoardSql('s.board') + "=$5 " +
+      "ORDER BY s.roll_no ASC",
+      [code,Number(test.test_series_id),aliases,String(Number(parsed.className)),normalizeTestBatchBoard(parsed.board),test.subject_name]
+    );
+    const eligible = new Map(studentsResult.rows.map((student) => [String(student.roll_no).trim().toUpperCase(), student]));
+    if (!eligible.size) throw Object.assign(new Error('No registered students found for this test'), { statusCode: 404 });
+
+    const entered = new Map();
     for (const record of records) {
-      const rollNo = String(record.roll_no || '').trim().toUpperCase();
-      let rawMarks = String(record.marks_obtained ?? '').trim().toUpperCase();
-      const remarks = String(record.remarks ?? record.comments ?? '').trim();
-
-      if (!/^IAT[0-9]{3,}$/.test(rollNo)) {
-        throw new Error('Invalid Test Batch roll number: ' + rollNo);
+      const roll = String((record && record.roll_no) || '').trim().toUpperCase();
+      if (!roll || entered.has(roll)) throw Object.assign(new Error('Marks contain a missing or repeated student'), { statusCode: 400 });
+      if (!eligible.has(roll)) throw Object.assign(new Error('Marks include a student who is not registered for this test'), { statusCode: 400 });
+      const marks = String(record.marks_obtained ?? record.marks ?? '').trim().toUpperCase();
+      if (!marks) throw Object.assign(new Error('Enter marks for each student included in this submission'), { statusCode: 400 });
+      if (marks !== 'A') {
+        const number = Number(marks);
+        if (!/^\d+$/.test(marks) || !Number.isInteger(number) || number < 0 || number > Number(test.total_marks)) {
+          throw Object.assign(new Error('One or more marks are outside the allowed range'), { statusCode: 400 });
+        }
       }
+      entered.set(roll, marks);
+    }
 
-      // Both Present and Absent students are eligible for this test/date.
-      // An Absent attendance record always takes precedence and stores A.
-      const eligible = await client.query(
-        `SELECT s.roll_no,a.status AS attendance_status
-         FROM test_batch_students s
-         JOIN test_batch_registrations r
-           ON UPPER(TRIM(r.roll_no))=UPPER(TRIM(s.roll_no))
-          AND UPPER(TRIM(r.test_code))=UPPER(TRIM($2))
-          AND r.status='Registered'
-          AND r.writing_date=$4::date
-         JOIN test_batch_attendance a
-           ON UPPER(TRIM(a.roll_no))=UPPER(TRIM(s.roll_no))
-          AND a.attendance_date=$4::date
-          AND a.status IN ('Present','Absent')
-         WHERE UPPER(TRIM(s.roll_no))=UPPER(TRIM($1))
-           AND s.test_series_id=$3
-         LIMIT 1`,
-        [rollNo, code, test.test_series_id, writingDate]
+    const submittedRolls = Array.from(entered.keys());
+    const existingSubmitted = await client.query(
+      "SELECT UPPER(TRIM(roll_no)) AS roll_no FROM test_batch_marks " +
+      "WHERE UPPER(TRIM(test_code))=$1 AND LOWER(TRIM(subject_name))=LOWER(TRIM($2)) " +
+      "AND UPPER(TRIM(roll_no))=ANY($3::text[]) FOR UPDATE",
+      [code,test.subject_name,submittedRolls]
+    );
+    if (existingSubmitted.rows.length && !isMarksAdmin) {
+      throw Object.assign(new Error('Saved marks exist for one or more selected students. Faculty must request edit approval.'), { statusCode: 403 });
+    }
+
+    for (const [roll, marks] of entered.entries()) {
+      const student = eligible.get(roll);
+      const updated = await client.query(
+        "UPDATE test_batch_marks SET total_marks=$1,marks_obtained=$2,comments=$3," +
+        "updated_by=$4,updated_by_name=$5,updated_at=CURRENT_TIMESTAMP " +
+        "WHERE UPPER(TRIM(roll_no))=UPPER(TRIM($6)) AND UPPER(TRIM(test_code))=$7 " +
+        "AND LOWER(TRIM(subject_name))=LOWER(TRIM($8))",
+        [Number(test.total_marks),marks,marks === 'A' ? 'Absent' : (records.find((r) => String(r.roll_no).trim().toUpperCase() === roll)?.remarks || null),
+          req.recordAuditActor.id,req.recordAuditActor.name,student.roll_no,code,test.subject_name]
       );
-
-      if (eligible.rows.length === 0) {
-        throw new Error('Student ' + rollNo + ' must have Present or Absent attendance for this test writing date');
+      if (!updated.rowCount) {
+        await client.query(
+          'INSERT INTO test_batch_marks (roll_no,test_code,subject_name,total_marks,marks_obtained,comments,entered_by,entered_by_name,entered_at,updated_by,updated_by_name) ' +
+          'VALUES ($1,$2,$3,$4,$5,$6,$7,$8,CURRENT_TIMESTAMP,$7,$8)',
+          [student.roll_no,code,test.subject_name,Number(test.total_marks),marks,marks === 'A' ? 'Absent' : (records.find((r) => String(r.roll_no).trim().toUpperCase() === roll)?.remarks || null),req.recordAuditActor.id,req.recordAuditActor.name]
+        );
       }
+    }
 
-      if (eligible.rows[0].attendance_status === 'Absent') {
-        rawMarks = 'A';
-      } else if (!rawMarks) {
-        // Empty marks for a Present student mean not entered yet.
-        // Preserve existing marks and allow partial saves.
-        continue;
-      }
-
-      const validation = validateTestBatchMarks(test.total_marks, rawMarks);
-      if (!validation.ok) {
-        throw new Error(rollNo + ': ' + validation.error);
-      }
-
-      // Faculty may enter a mark for the first time, but changing an existing
-      // Test Batch mark must go through the admin-approved edit-request flow.
-      const savedMark = await client.query(
-        `SELECT marks_obtained FROM test_batch_marks
-         WHERE UPPER(TRIM(roll_no))=UPPER(TRIM($1))
-           AND UPPER(TRIM(test_code))=UPPER(TRIM($2))
-           AND LOWER(TRIM(subject_name))=LOWER(TRIM($3))
-         FOR UPDATE`,
-        [rollNo, code, test.subject_name]
-      );
-      if (req.testBatchFacultyId && savedMark.rows.length &&
-          String(savedMark.rows[0].marks_obtained).trim().toUpperCase() !== validation.obtained) {
-        throw new Error('This mark is already saved. Request edit permission from an admin before changing it.');
-      }
-
+    const savedCountResult = await client.query(
+      "SELECT COUNT(DISTINCT UPPER(TRIM(m.roll_no))) AS saved_count FROM test_batch_marks m " +
+      "WHERE UPPER(TRIM(m.test_code))=$1 AND LOWER(TRIM(m.subject_name))=LOWER(TRIM($2)) " +
+      "AND UPPER(TRIM(m.roll_no))=ANY($3::text[]) AND COALESCE(TRIM(m.marks_obtained),'')<>''",
+      [code,test.subject_name,Array.from(eligible.keys())]
+    );
+    const allMarksEntered = Number(savedCountResult.rows[0]?.saved_count || 0) >= eligible.size;
+    if (allMarksEntered) {
       await client.query(
-        `INSERT INTO test_batch_marks
-          (roll_no,test_code,subject_name,total_marks,marks_obtained,comments,created_at,updated_at)
-         VALUES($1,$2,$3,$4,$5,$6,CURRENT_TIMESTAMP,CURRENT_TIMESTAMP)
-         ON CONFLICT (roll_no,test_code,subject_name)
-         DO UPDATE SET
-           total_marks=EXCLUDED.total_marks,
-           marks_obtained=EXCLUDED.marks_obtained,
-           comments=CASE
-             WHEN EXCLUDED.marks_obtained='A' THEN COALESCE(test_batch_marks.comments, EXCLUDED.comments)
-             ELSE EXCLUDED.comments
-           END,
-           updated_at=CURRENT_TIMESTAMP`,
-        [rollNo, code, test.subject_name, Number(test.total_marks), validation.obtained, remarks || null]
+        "UPDATE test_batch_tests SET marks_entry_status='Finalized',marks_finalized_at=CURRENT_TIMESTAMP," +
+        "marks_finalized_by=$1,updated_at=CURRENT_TIMESTAMP WHERE id=$2",
+        [req.testBatchFacultyId,Number(test.id)]
       );
+    } else {
+      await client.query("UPDATE test_batch_tests SET updated_at=CURRENT_TIMESTAMP WHERE id=$1", [Number(test.id)]);
     }
-
-    await client.query(
-      `UPDATE test_batch_tests
-       SET marks_entry_status='Draft',
-           marks_finalized_at=NULL,
-           marks_finalized_by=NULL,
-           updated_at=CURRENT_TIMESTAMP
-       WHERE id=$1`,
-      [test.id]
-    );
 
     await client.query('COMMIT');
-
-    res.json({
-      message: 'Marks saved for the selected writing date. Absent students are automatically recorded as A.',
-      marks_entry_status: 'Draft'
+    res.status(200).json({
+      message: 'Marks saved for ' + entered.size + ' student(s)' + (allMarksEntered ? '; all registered marks are complete' : '; remaining students can be submitted later'),
+      submitted_count: entered.size,
+      all_marks_entered: allMarksEntered
     });
-  } catch (err) {
+  } catch (error) {
     await client.query('ROLLBACK');
-    console.error('POST /test-batch/tests/:testCode/marks error:', err);
-    res.status(err.code ? 500 : 400).json({
-      error: err.message || 'Failed to save Test Batch marks'
-    });
-  } finally {
-    client.release();
-  }
-});
-
-app.post('/test-batch/tests/:testCode/marks/finalize', requireTestBatchAttendanceMarksAccess, async (req, res) => {
-  const client = await pool.connect();
-
-  try {
-    const code = String(req.params.testCode || '').trim().toUpperCase();
-    const writingDate = String(req.body?.writing_date || '').trim();
-    if (!/^\d{4}-\d{2}-\d{2}$/.test(writingDate)) return res.status(400).json({ error: 'A valid writing_date is required' });
-
-    const testResult = await client.query(
-      `SELECT id,test_code,test_series_id,subject_name,writing_date,total_marks,status,marks_entry_status
-       FROM test_batch_tests
-       WHERE UPPER(TRIM(test_code))=UPPER(TRIM($1))
-       LIMIT 1`,
-      [code]
-    );
-
-    if (testResult.rows.length === 0) {
-      return res.status(404).json({ error: 'Test Batch test not found' });
-    }
-
-    const test = testResult.rows[0];
-
-    if (!['Scheduled', 'Active', 'Completed', 'Returned'].includes(test.status)) {
-      return res.status(400).json({
-        error: 'Only posted Test Batch tests can be finalized'
-      });
-    }
-
-    if (test.marks_entry_status === 'Finalized') {
-      return res.json({ message: 'Marks are already finalized' });
-    }
-
-    const result = await client.query(
-      `SELECT
-         s.roll_no,
-         COALESCE(NULLIF(TRIM(m.marks_obtained), ''), NULL) AS marks_obtained
-       FROM test_batch_students s
-       JOIN test_batch_registrations r
-         ON r.roll_no=s.roll_no
-        AND UPPER(TRIM(r.test_code))=UPPER(TRIM($3))
-        AND r.status='Registered'
-        AND r.writing_date=$2::date
-       JOIN test_batch_attendance a
-         ON a.roll_no=s.roll_no
-        AND a.attendance_date=$2::date
-        AND a.status='Present'
-       LEFT JOIN test_batch_marks m
-         ON m.roll_no=s.roll_no
-        AND UPPER(TRIM(m.test_code))=UPPER(TRIM($3))
-        AND UPPER(TRIM(m.subject_name))=UPPER(TRIM($4))
-       WHERE s.test_series_id=$1
-       ORDER BY s.roll_no ASC`,
-      [test.test_series_id, writingDate, code, test.subject_name]
-    );
-
-    if (result.rows.length === 0) {
-      return res.status(400).json({
-        error: 'No Test Batch students marked Present for this writing date'
-      });
-    }
-
-    const missing = result.rows.filter(row => !row.marks_obtained);
-    if (missing.length > 0) {
-      return res.status(400).json({
-        error: 'Enter marks for all students on the selected writing date before finalizing',
-        missing_roll_numbers: missing.map(row => row.roll_no)
-      });
-    }
-
-    await client.query('BEGIN');
-
-    const remaining = await client.query(
-      `SELECT s.roll_no FROM test_batch_students s
-       JOIN test_batch_registrations r ON r.roll_no=s.roll_no AND UPPER(TRIM(r.test_code))=UPPER(TRIM($1)) AND r.status='Registered'
-       JOIN test_batch_attendance a ON a.roll_no=s.roll_no AND a.attendance_date=r.writing_date AND a.status='Present'
-       LEFT JOIN test_batch_marks m ON m.roll_no=s.roll_no AND UPPER(TRIM(m.test_code))=UPPER(TRIM($1)) AND UPPER(TRIM(m.subject_name))=UPPER(TRIM($2))
-       WHERE s.test_series_id=$3 AND (m.marks_obtained IS NULL OR TRIM(m.marks_obtained)='')`,
-      [code, test.subject_name, test.test_series_id]
-    );
-    const allDatesComplete = remaining.rows.length === 0;
-    await client.query(
-      `UPDATE test_batch_tests SET marks_entry_status=$1::varchar,
-       marks_finalized_at=CASE WHEN $1::varchar='Finalized' THEN CURRENT_TIMESTAMP ELSE NULL END,
-       marks_finalized_by=CASE WHEN $1::varchar='Finalized' THEN $2 ELSE NULL END,
-       updated_at=CURRENT_TIMESTAMP WHERE id=$3`,
-      [allDatesComplete ? 'Finalized' : 'Draft', req.testBatchAdminId, test.id]
-    );
-
-    await client.query('COMMIT');
-
-    res.json({
-      message: allDatesComplete ? 'All writing-date marks finalized successfully' : 'Selected writing date checked; other writing dates still need marks',
-      marks_entry_status: allDatesComplete ? 'Finalized' : 'Draft'
-    });
-  } catch (err) {
-    await client.query('ROLLBACK');
-    console.error('POST /test-batch/tests/:testCode/marks/finalize error:', err);
-    res.status(400).json({ error: err.message || 'Failed to finalize Test Batch marks' });
-  } finally {
-    client.release();
-  }
-});
-
-app.delete('/test-batch/tests/:testCode/marks/draft', requireTestBatchAttendanceMarksAccess, async (req, res) => {
-  const client = await pool.connect();
-
-  try {
-    const code = String(req.params.testCode || '').trim().toUpperCase();
-
-    const testResult = await client.query(
-      `SELECT id,marks_entry_status
-       FROM test_batch_tests
-       WHERE UPPER(TRIM(test_code))=UPPER(TRIM($1))
-       LIMIT 1`,
-      [code]
-    );
-
-    if (testResult.rows.length === 0) {
-      return res.status(404).json({ error: 'Test Batch test not found' });
-    }
-
-    if (testResult.rows[0].marks_entry_status === 'Finalized') {
-      return res.status(400).json({ error: 'Finalized marks cannot be reset' });
-    }
-
-    await client.query('BEGIN');
-
-    await client.query(
-      `DELETE FROM test_batch_marks
-       WHERE UPPER(TRIM(test_code))=UPPER(TRIM($1))`,
-      [code]
-    );
-
-    await client.query(
-      `UPDATE test_batch_tests
-       SET marks_entry_status='Pending',
-           marks_finalized_at=NULL,
-           marks_finalized_by=NULL,
-           updated_at=CURRENT_TIMESTAMP
-       WHERE id=$1`,
-      [testResult.rows[0].id]
-    );
-
-    await client.query('COMMIT');
-
-    res.json({ message: 'Test Batch draft marks reset successfully' });
-  } catch (err) {
-    await client.query('ROLLBACK');
-    console.error('DELETE /test-batch/tests/:testCode/marks/draft error:', err);
-    res.status(500).json({ error: 'Failed to reset Test Batch draft marks' });
+    console.error('POST Test Batch marks submission failed:', error);
+    res.status(error.statusCode || 500).json({ error: error.statusCode ? error.message : 'Could not save Test Batch marks' });
   } finally {
     client.release();
   }
@@ -7542,32 +8266,27 @@ app.get('/test-batch/series', requireTestBatchAttendanceMarksAccess, async (req,
 
 app.get('/test-batch/students/next-roll', requireTestBatchAttendanceMarksAccess, async (req, res) => {
   try {
-    const result = await pool.query(
-      'SELECT COALESCE(MAX(CAST(SUBSTRING(roll_no FROM 4) AS INTEGER)), 0) AS max_number FROM test_batch_students WHERE roll_no ~ $1',
-      ['^IAT[0-9]+$']
-    );
-    const nextNumber = Number(result.rows[0].max_number || 0) + 1;
-    res.json({ roll_no: 'IAT' + String(nextNumber).padStart(3, '0') });
+    const academicYear = String(req.query.academicYear || '').trim();
+    const rollNo = await generateRollNumber(pool, academicYear, { departmentCode: 'IAT' });
+    res.json({ roll_no: rollNo });
   } catch (err) {
     console.error('GET /test-batch/students/next-roll error:', err);
-    res.status(500).json({ error: 'Failed to generate next Test Batch roll number' });
+    res.status(400).json({ error: err.message || 'Failed to generate next Test Batch roll number' });
   }
 });
 
 app.get('/test-batch/students', requireTestBatchAttendanceMarksAccess, async (req, res) => {
   try {
-    const { search, seriesId, class: className } = req.query;
+    await ensureTestBatchSubjectSeriesSchema();
+    // Test Batch students are maintained separately in public.test_batch_students.
+    // Do not pull Regular IA students from public.students or depend on Test Series.
+    const { search, class: className } = req.query;
     const values = [];
     let where = 'WHERE 1=1';
 
-    if (seriesId) {
-      values.push(Number(seriesId));
-      where += ' AND s.test_series_id = $' + values.length;
-    }
-
     if (className) {
       values.push(String(className).trim());
-      where += ' AND s.class = $' + values.length;
+      where += ' AND TRIM(s.class) = TRIM($' + values.length + ')';
     }
 
     if (search) {
@@ -7576,44 +8295,30 @@ app.get('/test-batch/students', requireTestBatchAttendanceMarksAccess, async (re
     }
 
     const result = await pool.query(
-      'SELECT s.roll_no,s.name,s.class,s.board,s.mode_of_education,s.phone,s.email,s.school_name,s.subjects,' +
-      's.date_of_birth,s.academic_year_from,s.academic_year_to,s.parent_name,s.secondary_contact,s.reference,' +
-      's.created_at,s.updated_at,s.test_series_id,ts.name AS test_series_name ' +
-      'FROM test_batch_students s JOIN test_series ts ON ts.id=s.test_series_id ' +
-      where + ' ORDER BY s.roll_no ASC',
+      'SELECT s.roll_no, s.name, s.class, s.board, s.subjects, s.test_series_id, ' +
+      'COALESCE(s.physics_test_series_id,s.test_series_id) AS physics_test_series_id, ' +
+      'COALESCE(s.mathematics_test_series_id,s.test_series_id) AS mathematics_test_series_id, ' +
+      'ts.name AS test_series_name ' +
+      'FROM public.test_batch_students s ' +
+      'LEFT JOIN public.test_series ts ON ts.id = s.test_series_id ' +
+      where +
+      ' ORDER BY s.roll_no ASC',
       values
     );
 
-    const classValues = [];
-    let classWhere = 'WHERE 1=1';
-
-    if (seriesId) {
-      classValues.push(Number(seriesId));
-      classWhere += ' AND s.test_series_id = $' + classValues.length;
-    }
-
-    if (search) {
-      classValues.push('%' + String(search).trim() + '%');
-      classWhere += ' AND (s.roll_no ILIKE $' + classValues.length + ' OR s.name ILIKE $' + classValues.length + ')';
-    }
-
     const classResult = await pool.query(
-      'SELECT DISTINCT TRIM(s.class) AS class FROM test_batch_students s ' +
-      classWhere +
-      " AND s.class IS NOT NULL AND TRIM(s.class) <> '' " +
-      'ORDER BY TRIM(s.class) ASC',
-      classValues
+      'SELECT DISTINCT TRIM(s.class) AS class FROM public.test_batch_students s ' +
+      "WHERE s.class IS NOT NULL AND TRIM(s.class) <> '' " +
+      'ORDER BY TRIM(s.class) ASC'
     );
 
-    res.json({
+    return res.json({
       students: result.rows,
-      available_classes: classResult.rows
-        .map((row) => String(row.class).trim())
-        .filter(Boolean)
+      available_classes: classResult.rows.map((row) => String(row.class).trim()).filter(Boolean)
     });
   } catch (err) {
     console.error('GET /test-batch/students error:', err);
-    res.status(500).json({ error: 'Failed to fetch Test Batch students' });
+    return res.status(500).json({ error: 'Failed to fetch Test Batch students' });
   }
 });
 
@@ -7621,19 +8326,21 @@ app.post('/test-batch/students', requireTestBatchAttendanceMarksAccess, async (r
   const client = await pool.connect();
 
   try {
+    await ensureTestBatchSubjectSeriesSchema();
     const {
       enquiry_id, admission_token, roll_no,
       name, class: className, board, mode_of_education,
-      phone, email, school_name, password, test_series_id, subjects,
+      phone, email, school_name, password, test_series_id, physics_test_series_id, mathematics_test_series_id, subjects,
       date_of_birth, academic_year_from, academic_year_to,
       parent_name, secondary_contact, reference
     } = req.body || {};
 
-    const cleanRollNo = String(roll_no || '').trim().toUpperCase();
-    if (!cleanRollNo) return res.status(400).json({ error:'Roll number is required; enter it manually.' });
-    if (!/^IAT[0-9]{3,}$/.test(cleanRollNo)) return res.status(400).json({ error:'Test Batch roll number must use the IAT format, for example IAT014.' });
-    if (!name || !className || !test_series_id || !subjects) {
-      return res.status(400).json({ error:'Roll number, student name, class, subjects and test series are required' });
+    const academicYear = `${String(academic_year_from || '').trim()}-${String(academic_year_to || '').trim()}`;
+    if (!academic_year_from || !academic_year_to) return res.status(400).json({ error:'Academic Year From and Academic Year To are required to generate the Test Batch roll number.' });
+    const physicsSeriesId = Number(physics_test_series_id || test_series_id);
+    const mathematicsSeriesId = Number(mathematics_test_series_id || test_series_id);
+    if (!name || !className || !physicsSeriesId || !mathematicsSeriesId || !subjects) {
+      return res.status(400).json({ error:'Roll number, student name, class, subjects and both subject test series are required' });
     }
     if (academic_year_from && !/^\d{4}$/.test(String(academic_year_from))) return res.status(400).json({ error:'Academic Year From must be a four-digit year.' });
     if (academic_year_to && !/^\d{4}$/.test(String(academic_year_to))) return res.status(400).json({ error:'Academic Year To must be a four-digit year.' });
@@ -7642,7 +8349,7 @@ app.post('/test-batch/students', requireTestBatchAttendanceMarksAccess, async (r
     const validSubjects = validateTestBatchSubjects(subjects);
     if (!validSubjects) return res.status(400).json({ error:'Select Mathematics, Physics or Both' });
 
-    if (!await validateTestBatchSeries(test_series_id)) {
+    if (!await validateTestBatchSeries(physicsSeriesId) || !await validateTestBatchSeries(mathematicsSeriesId)) {
       return res.status(400).json({ error:'Invalid Test Series' });
     }
 
@@ -7654,7 +8361,7 @@ app.post('/test-batch/students', requireTestBatchAttendanceMarksAccess, async (r
     if (enquiry_id) {
       const admissionLock = await client.query(
         `SELECT id FROM enquiries
-         WHERE id=$1 AND status IN ('Pending','Admission In Progress') AND admission_token=$2
+         WHERE id=$1 AND status IN ('Pending','Rejected','Admission In Progress') AND admission_token=$2
          FOR UPDATE`,
         [enquiry_id, String(admission_token || '')]
       );
@@ -7664,24 +8371,23 @@ app.post('/test-batch/students', requireTestBatchAttendanceMarksAccess, async (r
       }
     }
 
+    const rollNo = await generateRollNumber(client, academicYear, { reserve: true, departmentCode: 'IAT' });
     const duplicateRoll = await client.query(
       'SELECT 1 FROM test_batch_students WHERE UPPER(TRIM(roll_no))=UPPER(TRIM($1)) LIMIT 1',
-      [cleanRollNo]
+      [rollNo]
     );
     if (duplicateRoll.rows.length) {
       await client.query('ROLLBACK');
-      return res.status(409).json({ error:'This Test Batch roll number already exists. Please enter a different roll number.' });
+      return res.status(409).json({ error:'Generated Test Batch roll number already exists. Please retry enrolment.' });
     }
-
-    const rollNo = cleanRollNo;
     const finalPassword = password && String(password).trim()
       ? String(password).trim()
       : rollNo;
 
     const inserted = await client.query(
       'INSERT INTO test_batch_students ' +
-      '(roll_no,name,class,board,mode_of_education,phone,email,school_name,subjects,password,must_reset_password,test_series_id,created_by,date_of_birth,academic_year_from,academic_year_to,parent_name,secondary_contact,reference) ' +
-      'VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,TRUE,$11,$12,$13,$14,$15,$16,$17,$18) ON CONFLICT DO NOTHING RETURNING roll_no',
+      '(roll_no,name,class,board,mode_of_education,phone,email,school_name,subjects,password,must_reset_password,test_series_id,physics_test_series_id,mathematics_test_series_id,created_by,date_of_birth,academic_year_from,academic_year_to,parent_name,secondary_contact,reference) ' +
+      'VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,TRUE,$11,$12,$13,$14,$15,$16,$17,$18,$19,$20) ON CONFLICT DO NOTHING RETURNING roll_no',
       [
         rollNo,
         String(name).trim(),
@@ -7693,7 +8399,9 @@ app.post('/test-batch/students', requireTestBatchAttendanceMarksAccess, async (r
         school_name ? String(school_name).trim() : null,
         validSubjects,
         finalPassword,
-        Number(test_series_id),
+        physicsSeriesId,
+        physicsSeriesId,
+        mathematicsSeriesId,
         req.testBatchAdminId,
         date_of_birth || null,
         academic_year_from || null,
@@ -7722,7 +8430,7 @@ app.post('/test-batch/students', requireTestBatchAttendanceMarksAccess, async (r
       const admitted = await client.query(
         `UPDATE enquiries
          SET status='Admitted', admission_token=NULL, admission_started_at=NULL, comment=NULL, reason=NULL
-         WHERE id=$1 AND status IN ('Pending','Admission In Progress') AND admission_token=$2
+         WHERE id=$1 AND status IN ('Pending','Rejected','Admission In Progress') AND admission_token=$2
          RETURNING id`,
         [enquiry_id, String(admission_token || '')]
       );
@@ -7750,21 +8458,24 @@ app.put('/test-batch/students/:roll_no', requireTestBatchAttendanceMarksAccess, 
   const client = await pool.connect();
 
   try {
+    await ensureTestBatchSubjectSeriesSchema();
     const oldRoll = String(req.params.roll_no).toUpperCase().trim();
     const {
       name, class: className, board, mode_of_education,
-      phone, email, school_name, password, test_series_id, subjects,
+      phone, email, school_name, password, test_series_id, physics_test_series_id, mathematics_test_series_id, subjects,
       date_of_birth, academic_year_from, academic_year_to,
       parent_name, secondary_contact, reference
     } = req.body || {};
 
-    if (!name || !className || !test_series_id || !subjects) return res.status(400).json({ error:'Student name, class, subjects and test series are required' });
+    const physicsSeriesId = Number(physics_test_series_id || test_series_id);
+    const mathematicsSeriesId = Number(mathematics_test_series_id || test_series_id);
+    if (!name || !className || !physicsSeriesId || !mathematicsSeriesId || !subjects) return res.status(400).json({ error:'Student name, class, subjects and both subject test series are required' });
     if (academic_year_from && !/^\d{4}$/.test(String(academic_year_from))) return res.status(400).json({ error:'Academic Year From must be a four-digit year.' });
     if (academic_year_to && !/^\d{4}$/.test(String(academic_year_to))) return res.status(400).json({ error:'Academic Year To must be a four-digit year.' });
     if (academic_year_from && academic_year_to && Number(academic_year_to) <= Number(academic_year_from)) return res.status(400).json({ error:'Academic Year To must be later than Academic Year From.' });
     const validSubjects = validateTestBatchSubjects(subjects);
     if (!validSubjects) return res.status(400).json({ error:'Select Mathematics, Physics or Both' });
-    if (!await validateTestBatchSeries(test_series_id)) return res.status(400).json({ error:'Invalid Test Series' });
+    if (!await validateTestBatchSeries(physicsSeriesId) || !await validateTestBatchSeries(mathematicsSeriesId)) return res.status(400).json({ error:'Invalid Test Series' });
 
     await client.query('BEGIN');
 
@@ -7787,7 +8498,9 @@ app.put('/test-batch/students/:roll_no', requireTestBatchAttendanceMarksAccess, 
       email ? String(email).trim() : null,
       school_name ? String(school_name).trim() : null,
       validSubjects,
-      Number(test_series_id),
+      physicsSeriesId,
+      physicsSeriesId,
+      mathematicsSeriesId,
       date_of_birth || null,
       academic_year_from || null,
       academic_year_to || null,
@@ -7798,16 +8511,16 @@ app.put('/test-batch/students/:roll_no', requireTestBatchAttendanceMarksAccess, 
 
     let query =
       'UPDATE test_batch_students SET name=$1,class=$2,board=$3,mode_of_education=$4,' +
-      'phone=$5,email=$6,school_name=$7,subjects=$8,test_series_id=$9,date_of_birth=$10,' +
-      'academic_year_from=$11,academic_year_to=$12,parent_name=$13,secondary_contact=$14,reference=$15,' +
+      'phone=$5,email=$6,school_name=$7,subjects=$8,test_series_id=$9,physics_test_series_id=$10,mathematics_test_series_id=$11,date_of_birth=$12,' +
+      'academic_year_from=$13,academic_year_to=$14,parent_name=$15,secondary_contact=$16,reference=$17,' +
       'updated_at=CURRENT_TIMESTAMP';
 
     if (password && String(password).trim()) {
       values.push(String(password).trim(), oldRoll);
-      query += ',password=$16,must_reset_password=TRUE WHERE UPPER(TRIM(roll_no))=$17 RETURNING roll_no';
+      query += ',password=$18,must_reset_password=TRUE WHERE UPPER(TRIM(roll_no))=$19 RETURNING roll_no';
     } else {
       values.push(oldRoll);
-      query += ' WHERE UPPER(TRIM(roll_no))=$16 RETURNING roll_no';
+      query += ' WHERE UPPER(TRIM(roll_no))=$18 RETURNING roll_no';
     }
 
     const result = await client.query(query, values);
@@ -7870,7 +8583,7 @@ app.get('/test-batch/marks', requireTestBatchAttendanceMarksAccess, async (req,r
 
     const result = await pool.query(
       'SELECT m.id,m.roll_no,s.name,ts.name AS test_series_name,m.test_code,m.subject_name,' +
-      'm.total_marks,m.marks_obtained,m.comments,m.created_at,m.updated_at ' +
+      'm.total_marks,m.marks_obtained,m.comments,m.created_at,m.updated_at,m.entered_by,m.entered_by_name,m.entered_at,m.updated_by,m.updated_by_name,m.updated_at ' +
       'FROM test_batch_marks m JOIN test_batch_students s ON s.roll_no=m.roll_no ' +
       'JOIN test_series ts ON ts.id=s.test_series_id ' + where +
       ' ORDER BY m.created_at DESC,m.id DESC',
@@ -7899,15 +8612,17 @@ app.post('/test-batch/marks', requireTestBatchAttendanceMarksAccess, async (req,
     if (!validation.ok) return res.status(400).json({ error:validation.error });
 
     const result = await pool.query(
-      'INSERT INTO test_batch_marks(roll_no,test_code,subject_name,total_marks,marks_obtained,comments) ' +
-      'VALUES($1,$2,$3,$4,$5,$6) RETURNING *',
+      'INSERT INTO test_batch_marks(roll_no,test_code,subject_name,total_marks,marks_obtained,comments,entered_by,entered_by_name,entered_at,updated_by,updated_by_name) ' +
+      'VALUES($1,$2,$3,$4,$5,$6,$7,$8,CURRENT_TIMESTAMP,$7,$8) RETURNING *',
       [
         String(roll_no).trim().toUpperCase(),
         String(test_code).trim(),
         String(subject_name).trim(),
         Number(total_marks),
         validation.obtained,
-        comments ? String(comments).trim() : null
+        comments ? String(comments).trim() : null,
+        req.recordAuditActor.id,
+        req.recordAuditActor.name
       ]
     );
 
@@ -7927,8 +8642,8 @@ app.put('/test-batch/marks/:id', requireTestBatchAdmin, async (req,res) => {
 
     const result = await pool.query(
       'UPDATE test_batch_marks SET test_code=$1,subject_name=$2,total_marks=$3,marks_obtained=$4,' +
-      'comments=$5,updated_at=CURRENT_TIMESTAMP WHERE id=$6 RETURNING *',
-      [String(test_code).trim(),String(subject_name).trim(),Number(total_marks),validation.obtained,comments ? String(comments).trim() : null,Number(req.params.id)]
+      'comments=$5,updated_by=$6,updated_by_name=$7,updated_at=CURRENT_TIMESTAMP WHERE id=$8 RETURNING *',
+      [String(test_code).trim(),String(subject_name).trim(),Number(total_marks),validation.obtained,comments ? String(comments).trim() : null,req.recordAuditActor.id,req.recordAuditActor.name,Number(req.params.id)]
     );
 
     if (result.rows.length===0) return res.status(404).json({ error:'Test Batch mark not found' });
@@ -7957,257 +8672,142 @@ app.get('/test-batch/attendance', requireTestBatchAttendanceMarksAccess, async (
     const { search, seriesId } = req.query;
     const values = [date];
     let where = 'WHERE 1=1';
-
-    if (seriesId) {
-      values.push(Number(seriesId));
-      where += ' AND s.test_series_id=$' + values.length;
-    }
-
-    if (search) {
-      values.push('%' + String(search).trim() + '%');
-      where += ' AND (s.roll_no ILIKE $' + values.length + ' OR s.name ILIKE $' + values.length + ')';
-    }
-
-    // Test Batch attendance is date-eligible only.
-    // A student appears on the marking screen only when they have
-    // a registered test application for the selected writing date.
+    if (seriesId) { values.push(Number(seriesId)); where += ' AND s.test_series_id=$' + values.length; }
+    if (search) { values.push('%' + String(search).trim() + '%'); where += ' AND (s.roll_no ILIKE $' + values.length + ' OR s.name ILIKE $' + values.length + ')'; }
     const result = await pool.query(
-      `SELECT
-          s.roll_no,
-          s.name,
-          s.academic_year_from,
-          s.academic_year_to,
-          ts.name AS test_series_name,
-          (
-            SELECT STRING_AGG(DISTINCT TRIM(tr.test_code), ', ' ORDER BY TRIM(tr.test_code))
-            FROM test_batch_registrations tr
-            WHERE UPPER(TRIM(tr.roll_no)) = UPPER(TRIM(s.roll_no))
-              AND tr.writing_date = $1
-          ) AS test_codes,
-          a.id,
-          a.attendance_date,
-          a.status,
-          a.marked_by,
-          a.marked_at,
-          a.edited_by,
-          a.edited_at
-        FROM test_batch_students s
-        JOIN test_series ts
-          ON ts.id = s.test_series_id
-        LEFT JOIN test_batch_attendance a
-          ON a.roll_no = s.roll_no
-         AND a.attendance_date = $1
-        ${where}
-        AND EXISTS (
-          SELECT 1
-          FROM test_batch_registrations tr
-          WHERE UPPER(TRIM(tr.roll_no)) = UPPER(TRIM(s.roll_no))
-            AND tr.writing_date = $1
-        )
-        ORDER BY s.roll_no ASC`,
+      `SELECT s.roll_no,s.name,s.academic_year_from,s.academic_year_to,
+              ts.name AS test_series_name,tr.test_code,
+              a.id,a.attendance_date,a.status,a.marked_by,a.marked_by_name,a.marked_at,
+              a.edited_by,a.edited_by_name,a.edited_at
+       FROM test_batch_students s
+       JOIN test_series ts ON ts.id=s.test_series_id
+       JOIN test_batch_registrations tr
+         ON UPPER(TRIM(tr.roll_no))=UPPER(TRIM(s.roll_no))
+        AND tr.writing_date=$1::date AND tr.status='Registered'
+       LEFT JOIN test_batch_attendance a
+         ON UPPER(TRIM(a.roll_no))=UPPER(TRIM(s.roll_no))
+        AND a.attendance_date=$1::date
+        AND UPPER(TRIM(a.test_code))=UPPER(TRIM(tr.test_code))
+       ${where}
+       ORDER BY s.roll_no ASC,tr.test_code ASC`,
       values
     );
-
     res.json({ attendance:result.rows });
   } catch (err) {
-    console.error('GET /test-batch/attendance error:', err);
+    console.error('GET /test-batch/attendance error:',err);
     res.status(500).json({ error:'Failed to fetch Test Batch attendance' });
   }
 });
 
 app.post('/test-batch/attendance', requireTestBatchAttendanceMarksAccess, async (req,res) => {
-  const client = await pool.connect();
+  const client=await pool.connect();
   try {
-    const { records, attendanceDate } = req.body || {};
-    if (!attendanceDate || !Array.isArray(records) || records.length===0) {
-      return res.status(400).json({ error:'attendanceDate and records are required' });
-    }
-
+    const { records, attendanceDate }=req.body||{};
+    if(!attendanceDate||!Array.isArray(records)||!records.length)
+      return res.status(400).json({error:'attendanceDate and records are required'});
     await client.query('BEGIN');
-
-    for (const record of records) {
-      const roll = String(record.roll_no || '').trim().toUpperCase();
-      const status = String(record.status || '').trim();
-
-      if (!roll || !['Present','Absent'].includes(status)) {
-        throw new Error('Each attendance record needs a valid roll number and status');
-      }
-
-      const student = await client.query(
-        'SELECT roll_no FROM test_batch_students WHERE UPPER(TRIM(roll_no))=UPPER(TRIM($1))',
-        [roll]
-      );
-
-      if (student.rows.length===0) {
-        throw new Error('Test Batch student not found: ' + roll);
-      }
-
-      const registration = await client.query(
-        `SELECT 1
-         FROM test_batch_registrations tr
-         WHERE UPPER(TRIM(tr.roll_no))=UPPER(TRIM($1))
-           AND tr.writing_date=$2::date
-           AND tr.status='Registered'
-         LIMIT 1`,
-        [roll, attendanceDate]
-      );
-
-      if (registration.rows.length===0) {
-        throw new Error(`No registered test application found for ${roll} on ${attendanceDate}`);
-      }
-
-      // Faculty can create attendance, but changing a saved status requires
-      // an approved Test Batch edit request.
-      const savedAttendance = await client.query(
+    const seen=new Set();
+    for(const record of records){
+      const roll=String(record.roll_no||'').trim().toUpperCase();
+      const testCode=String(record.test_code||'').trim().toUpperCase();
+      const status=String(record.status||'').trim();
+      const key=roll+'|'+testCode;
+      if(!roll||!testCode||!['Present','Absent'].includes(status)||seen.has(key))
+        throw new Error('Each attendance record requires a unique student, test code and valid status.');
+      seen.add(key);
+      const eligible=await client.query(
+        `SELECT t.test_code,t.subject_name,t.total_marks
+         FROM test_batch_registrations r
+         JOIN test_batch_tests t ON UPPER(TRIM(t.test_code))=UPPER(TRIM(r.test_code))
+         WHERE UPPER(TRIM(r.roll_no))=UPPER(TRIM($1))
+           AND UPPER(TRIM(r.test_code))=UPPER(TRIM($2))
+           AND r.writing_date=$3::date AND r.status='Registered' LIMIT 1`,
+        [roll,testCode,attendanceDate]);
+      if(!eligible.rows.length) throw new Error('No active registration for '+roll+' in test '+testCode+' on '+attendanceDate);
+      const saved=await client.query(
         `SELECT status FROM test_batch_attendance
-         WHERE UPPER(TRIM(roll_no))=UPPER(TRIM($1)) AND attendance_date=$2::date
-         FOR UPDATE`,
-        [roll, attendanceDate]
-      );
-      if (req.testBatchFacultyId && savedAttendance.rows.length &&
-          String(savedAttendance.rows[0].status) !== status) {
-        throw new Error('Attendance is already saved. Request edit permission from an admin before changing it.');
-      }
-
-      // Update unchanged saved values safely, or create a new attendance record.
+         WHERE UPPER(TRIM(roll_no))=UPPER(TRIM($1))
+           AND attendance_date=$2::date AND UPPER(TRIM(test_code))=UPPER(TRIM($3))
+         FOR UPDATE`,[roll,attendanceDate,testCode]);
+      if(req.testBatchFacultyId&&saved.rows.length&&String(saved.rows[0].status)!==status)
+        throw new Error('Attendance for '+roll+' in '+testCode+' is saved. Request edit permission for this test.');
       await client.query(
         `INSERT INTO test_batch_attendance
-          (roll_no,attendance_date,status,marked_by,marked_at,edited_by,edited_at)
-         VALUES($1,$2::date,$3,$4,CURRENT_TIMESTAMP,NULL,NULL)
-         ON CONFLICT(roll_no,attendance_date) DO UPDATE SET
-           status=EXCLUDED.status,
-           edited_by=EXCLUDED.marked_by,
-           edited_at=CURRENT_TIMESTAMP`,
-        [roll,attendanceDate,status,req.testBatchFacultyId || req.testBatchAdminId]
-      );
-
-      if (status === 'Absent') {
-        // Automatically write A for every registered test the student had
-        // on this writing date, including when an earlier numeric mark exists.
-        const registeredTests = await client.query(
-          `SELECT DISTINCT t.test_code,t.subject_name,t.total_marks
-           FROM test_batch_registrations r
-           JOIN test_batch_tests t
-             ON UPPER(TRIM(t.test_code))=UPPER(TRIM(r.test_code))
-           WHERE UPPER(TRIM(r.roll_no))=UPPER(TRIM($1))
-             AND r.writing_date=$2::date
-             AND r.status='Registered'`,
-          [roll, attendanceDate]
-        );
-
-        for (const test of registeredTests.rows) {
-          const previousMark = await client.query(
-            `SELECT marks_obtained FROM test_batch_marks
-             WHERE UPPER(TRIM(roll_no))=UPPER(TRIM($1))
-               AND UPPER(TRIM(test_code))=UPPER(TRIM($2))
-               AND LOWER(TRIM(subject_name))=LOWER(TRIM($3))
-             FOR UPDATE`,
-            [roll, test.test_code, test.subject_name]
-          );
-          if (req.testBatchFacultyId && previousMark.rows.length &&
-              String(previousMark.rows[0].marks_obtained).trim().toUpperCase() !== 'A') {
-            throw new Error('A saved mark exists for ' + roll + ' in ' + test.test_code + '. Request admin approval before changing it to absent.');
-          }
-          await client.query(
-            `INSERT INTO test_batch_marks
-              (roll_no,test_code,subject_name,total_marks,marks_obtained,comments,created_at,updated_at)
-             VALUES($1,$2,$3,$4,'A',NULL,CURRENT_TIMESTAMP,CURRENT_TIMESTAMP)
-             ON CONFLICT(roll_no,test_code,subject_name) DO UPDATE SET
-               total_marks=EXCLUDED.total_marks,
-               marks_obtained='A',
-               updated_at=CURRENT_TIMESTAMP`,
-            [roll,test.test_code,test.subject_name,Number(test.total_marks)]
-          );
-        }
+          (roll_no,attendance_date,test_code,status,marked_by,marked_by_name,marked_at,edited_by,edited_by_name,edited_at)
+         VALUES($1,$2::date,$3,$4,$5,$6,CURRENT_TIMESTAMP,NULL,NULL,NULL)
+         ON CONFLICT(roll_no,attendance_date,test_code) DO UPDATE SET
+          status=EXCLUDED.status,edited_by=EXCLUDED.marked_by,
+          edited_by_name=EXCLUDED.marked_by_name,edited_at=CURRENT_TIMESTAMP`,
+        [roll,attendanceDate,testCode,status,req.recordAuditActor.id,req.recordAuditActor.name]);
+      if(status==='Absent'){
+        const test=eligible.rows[0];
+        const prior=await client.query(
+          `SELECT marks_obtained FROM test_batch_marks
+           WHERE UPPER(TRIM(roll_no))=UPPER(TRIM($1))
+             AND UPPER(TRIM(test_code))=UPPER(TRIM($2))
+             AND LOWER(TRIM(subject_name))=LOWER(TRIM($3)) FOR UPDATE`,
+          [roll,test.test_code,test.subject_name]);
+        if(req.testBatchFacultyId&&prior.rows.length&&String(prior.rows[0].marks_obtained).trim().toUpperCase()!=='A')
+          throw new Error('A mark already exists for '+roll+' in '+testCode+'. Request admin edit permission first.');
+        await client.query(
+          `INSERT INTO test_batch_marks
+           (roll_no,test_code,subject_name,total_marks,marks_obtained,comments,created_at,updated_at,entered_by,entered_by_name,entered_at,updated_by,updated_by_name)
+           VALUES($1,$2,$3,$4,'A',NULL,CURRENT_TIMESTAMP,CURRENT_TIMESTAMP,$5,$6,CURRENT_TIMESTAMP,$5,$6)
+           ON CONFLICT(roll_no,test_code,subject_name) DO UPDATE SET
+             total_marks=EXCLUDED.total_marks,marks_obtained='A',
+             updated_by=$5,updated_by_name=$6,updated_at=CURRENT_TIMESTAMP`,
+          [roll,test.test_code,test.subject_name,Number(test.total_marks),req.recordAuditActor.id,req.recordAuditActor.name]);
       }
     }
-
     await client.query('COMMIT');
-    res.json({ message:'Test Batch attendance and absent marks saved successfully' });
-  } catch (err) {
+    res.json({message:'Test Batch test-wise attendance saved successfully'});
+  } catch(err) {
     await client.query('ROLLBACK');
-    console.error('POST /test-batch/attendance error:', err);
-    res.status(err.code ? 500 : 400).json({
-      error: err.message || 'Failed to save Test Batch attendance',
-      ...(err.code ? { details: err.message } : {})
-    });
-  } finally {
-    client.release();
-  }
+    console.error('POST /test-batch/attendance error:',err);
+    res.status(err.code?500:400).json({error:err.message||'Failed to save Test Batch attendance'});
+  } finally { client.release(); }
 });
 
 app.put('/test-batch/attendance/:id', requireTestBatchAdmin, async (req,res) => {
-  const client = await pool.connect();
+  const client=await pool.connect();
   try {
-    const status = String(req.body?.status || '').trim();
-    if (!['Present','Absent'].includes(status)) {
-      return res.status(400).json({ error:'Invalid attendance status' });
-    }
-
+    const status=String(req.body?.status||'').trim();
+    if(!['Present','Absent'].includes(status)) return res.status(400).json({error:'Invalid attendance status'});
     await client.query('BEGIN');
-    const result = await client.query(
-      `UPDATE test_batch_attendance a
-       SET status=$1,
-           edited_by=$2,
-           edited_at=CURRENT_TIMESTAMP
-       WHERE a.id=$3
-         AND EXISTS (
-           SELECT 1
-           FROM test_batch_registrations tr
-           WHERE UPPER(TRIM(tr.roll_no)) = UPPER(TRIM(a.roll_no))
-             AND tr.writing_date = a.attendance_date
-             AND tr.status='Registered'
-         )
+    const result=await client.query(
+      `UPDATE test_batch_attendance a SET status=$1,
+        edited_by=$2,edited_by_name=$3,edited_at=CURRENT_TIMESTAMP
+       WHERE a.id=$4 AND EXISTS(
+         SELECT 1 FROM test_batch_registrations r
+         WHERE UPPER(TRIM(r.roll_no))=UPPER(TRIM(a.roll_no))
+           AND UPPER(TRIM(r.test_code))=UPPER(TRIM(a.test_code))
+           AND r.writing_date=a.attendance_date AND r.status='Registered')
        RETURNING a.*`,
-      [status,req.testBatchAdminId,Number(req.params.id)]
-    );
-
-    if (result.rows.length===0) {
-      await client.query('ROLLBACK');
-      return res.status(404).json({ error:'Eligible Test Batch attendance record not found' });
-    }
-
-    const attendance = result.rows[0];
-    if (status === 'Absent') {
-      const registeredTests = await client.query(
-        `SELECT DISTINCT t.test_code,t.subject_name,t.total_marks
-         FROM test_batch_registrations r
-         JOIN test_batch_tests t
-           ON UPPER(TRIM(t.test_code))=UPPER(TRIM(r.test_code))
-         WHERE UPPER(TRIM(r.roll_no))=UPPER(TRIM($1))
-           AND r.writing_date=$2::date
-           AND r.status='Registered'`,
-        [attendance.roll_no,attendance.attendance_date]
-      );
-
-      for (const test of registeredTests.rows) {
+      [status,req.recordAuditActor.id,req.recordAuditActor.name,Number(req.params.id)]);
+    if(!result.rows.length){await client.query('ROLLBACK');return res.status(404).json({error:'Eligible test-wise attendance record not found'});}
+    const attendance=result.rows[0];
+    if(status==='Absent'){
+      const test=await client.query(
+        'SELECT test_code,subject_name,total_marks FROM test_batch_tests WHERE UPPER(TRIM(test_code))=UPPER(TRIM($1)) LIMIT 1',
+        [attendance.test_code]);
+      if(test.rows.length){
+        const t=test.rows[0];
         await client.query(
           `INSERT INTO test_batch_marks
-            (roll_no,test_code,subject_name,total_marks,marks_obtained,comments,created_at,updated_at)
-           VALUES($1,$2,$3,$4,'A',NULL,CURRENT_TIMESTAMP,CURRENT_TIMESTAMP)
+           (roll_no,test_code,subject_name,total_marks,marks_obtained,comments,created_at,updated_at,entered_by,entered_by_name,entered_at,updated_by,updated_by_name)
+           VALUES($1,$2,$3,$4,'A',NULL,CURRENT_TIMESTAMP,CURRENT_TIMESTAMP,$5,$6,CURRENT_TIMESTAMP,$5,$6)
            ON CONFLICT(roll_no,test_code,subject_name) DO UPDATE SET
-             total_marks=EXCLUDED.total_marks,
-             marks_obtained='A',
-             updated_at=CURRENT_TIMESTAMP`,
-          [attendance.roll_no,test.test_code,test.subject_name,Number(test.total_marks)]
-        );
+             total_marks=EXCLUDED.total_marks,marks_obtained='A',updated_by=$5,updated_by_name=$6,updated_at=CURRENT_TIMESTAMP`,
+          [attendance.roll_no,t.test_code,t.subject_name,Number(t.total_marks),req.recordAuditActor.id,req.recordAuditActor.name]);
       }
     }
-
     await client.query('COMMIT');
-    res.json({
-      message: status === 'Absent'
-        ? 'Test Batch attendance updated and marks automatically recorded as A'
-        : 'Test Batch attendance updated successfully',
-      attendance
-    });
-  } catch (err) {
+    res.json({message:'Test-wise attendance updated successfully',attendance});
+  } catch(err) {
     await client.query('ROLLBACK');
-    console.error('PUT /test-batch/attendance/:id error:', err);
-    res.status(err.code ? 500 : 400).json({ error:err.message || 'Failed to update Test Batch attendance' });
-  } finally {
-    client.release();
-  }
+    console.error('PUT /test-batch/attendance/:id error:',err);
+    res.status(err.code?500:400).json({error:err.message||'Failed to update attendance'});
+  } finally { client.release(); }
 });
 
 app.get('/test-batch/attendance-report', requireTestBatchAttendanceMarksAccess, async (req,res) => {
@@ -8235,10 +8835,11 @@ app.get('/test-batch/attendance-report', requireTestBatchAttendanceMarksAccess, 
           s.name,
           ts.name AS test_series_name,
           a.attendance_date,
+          a.test_code,
           a.status,
-          a.marked_by,
+          a.marked_by, a.marked_by_name,
           a.marked_at,
-          a.edited_by,
+          a.edited_by, a.edited_by_name,
           a.edited_at
         FROM test_batch_attendance a
         JOIN test_batch_students s
@@ -8251,6 +8852,7 @@ app.get('/test-batch/attendance-report', requireTestBatchAttendanceMarksAccess, 
           FROM test_batch_registrations tr
           WHERE UPPER(TRIM(tr.roll_no)) = UPPER(TRIM(a.roll_no))
             AND tr.writing_date = a.attendance_date
+            AND UPPER(TRIM(tr.test_code))=UPPER(TRIM(a.test_code))
         )
         ORDER BY a.attendance_date DESC,a.roll_no ASC`,
       values
@@ -8337,21 +8939,29 @@ app.get('/test-batch/dashboard', requireTestBatchAttendanceMarksAccess, async (r
 
 app.get('/test-batch/student/:roll_no', async (req,res) => {
   try {
+    await ensureRecordAuditSchema();
+    await ensureTestBatchSubjectSeriesSchema();
     const roll=String(req.params.roll_no).toUpperCase().trim();
-    if(!/^IAT[0-9]{3,}$/.test(roll)) return res.status(400).json({error:'Invalid Test Batch roll number'});
+    if(!/^(?:IAT|[0-9]{2}IAT)[0-9]{3,}$/.test(roll)) return res.status(400).json({error:'Invalid Test Batch roll number'});
 
     const studentResult=await pool.query(
       'SELECT s.roll_no,s.name,s.class,s.board,s.mode_of_education,s.phone,s.email,s.school_name,s.subjects,' +
       's.date_of_birth,s.academic_year_from,s.academic_year_to,s.parent_name,s.secondary_contact,s.reference,' +
-      's.test_series_id,ts.name AS test_series_name FROM test_batch_students s ' +
-      'JOIN test_series ts ON ts.id=s.test_series_id WHERE s.roll_no=$1',
+      's.test_series_id,legacy_series.name AS test_series_name,' +
+      's.physics_test_series_id,physics_series.name AS physics_test_series_name,' +
+      's.mathematics_test_series_id,mathematics_series.name AS mathematics_test_series_name ' +
+      'FROM test_batch_students s ' +
+      'LEFT JOIN test_series legacy_series ON legacy_series.id=s.test_series_id ' +
+      'LEFT JOIN test_series physics_series ON physics_series.id=s.physics_test_series_id ' +
+      'LEFT JOIN test_series mathematics_series ON mathematics_series.id=s.mathematics_test_series_id ' +
+      'WHERE UPPER(TRIM(s.roll_no))=UPPER(TRIM($1))',
       [roll]
     );
 
     if(studentResult.rows.length===0) return res.status(404).json({error:'Test Batch student not found'});
 
     const marksResult=await pool.query(
-      'SELECT m.id,m.test_code,m.subject_name,m.total_marks,m.marks_obtained,m.comments,m.created_at,t.portion ' +
+      'SELECT m.id,m.test_code,m.subject_name,m.total_marks,m.marks_obtained,m.comments,m.created_at,m.entered_by,m.entered_by_name,m.entered_at,m.updated_by,m.updated_by_name,m.updated_at,t.portion ' +
       'FROM test_batch_marks m ' +
       'LEFT JOIN test_batch_tests t ON UPPER(TRIM(t.test_code))=UPPER(TRIM(m.test_code)) ' +
       'WHERE m.roll_no=$1 ORDER BY m.created_at DESC,m.id DESC',
@@ -8359,34 +8969,17 @@ app.get('/test-batch/student/:roll_no', async (req,res) => {
     );
 
     const attendanceResult=await pool.query(
-      'SELECT a.id,a.attendance_date,a.status,a.marked_by,a.marked_at,a.edited_by,a.edited_at, ' +
-      'COALESCE((' +
-      '  SELECT tr.test_code FROM test_batch_registrations tr ' +
-      '  WHERE UPPER(TRIM(tr.roll_no))=UPPER(TRIM(a.roll_no)) ' +
-      '    AND tr.writing_date=a.attendance_date ' +
-      '  ORDER BY tr.registered_at DESC NULLS LAST,tr.test_code ASC LIMIT 1' +
-      '),(' +
-      '  SELECT t.test_code FROM test_batch_tests t ' +
-      '  WHERE t.writing_date=a.attendance_date ' +
-      '  ORDER BY t.test_code ASC LIMIT 1' +
-      ')) AS test_code, ' +
-      'COALESCE((' +
-      '  SELECT t.subject_name FROM test_batch_registrations tr ' +
-      '  JOIN test_batch_tests t ON UPPER(TRIM(t.test_code))=UPPER(TRIM(tr.test_code)) ' +
-      '  WHERE UPPER(TRIM(tr.roll_no))=UPPER(TRIM(a.roll_no)) ' +
-      '    AND tr.writing_date=a.attendance_date ' +
-      '  ORDER BY tr.registered_at DESC NULLS LAST,tr.test_code ASC LIMIT 1' +
-      '),(' +
-      '  SELECT t.subject_name FROM test_batch_tests t ' +
-      '  WHERE t.writing_date=a.attendance_date ' +
-      '  ORDER BY t.test_code ASC LIMIT 1' +
-      ')) AS subject_name ' +
+      'SELECT a.id,a.attendance_date,a.status,a.marked_by,a.marked_by_name,a.marked_at,a.edited_by,a.edited_by_name,a.edited_at,a.test_code, ' +
+      '(SELECT t.subject_name FROM test_batch_tests t ' +
+      ' WHERE UPPER(TRIM(t.test_code))=UPPER(TRIM(a.test_code)) LIMIT 1) AS subject_name ' +
       'FROM test_batch_attendance a ' +
       'WHERE UPPER(TRIM(a.roll_no))=UPPER(TRIM($1)) ' +
       'AND EXISTS (' +
       '  SELECT 1 FROM test_batch_registrations tr ' +
       '  WHERE UPPER(TRIM(tr.roll_no))=UPPER(TRIM(a.roll_no)) ' +
-      '    AND tr.writing_date=a.attendance_date' +
+      '    AND tr.writing_date=a.attendance_date ' +
+      '    AND UPPER(TRIM(tr.test_code))=UPPER(TRIM(a.test_code)) ' +
+      '    AND tr.status=\'Registered\'' +
       ') ' +
       'ORDER BY a.attendance_date DESC,a.id DESC LIMIT 100',
       [roll]
@@ -8408,27 +9001,107 @@ app.get('/test-batch/student/:roll_no', async (req,res) => {
 });
 
 /* =========================================================
+   TEST BATCH MOBILE STUDENT PROFILE
+   Existing IA student accounts are stored in public.students.
+   Keep Test Batch marks/attendance in their dedicated tables.
+========================================================= */
+app.get('/test-batch/student/:rollNo', async (req, res) => {
+  try {
+    await ensureRecordAuditSchema();
+    const roll = String(req.params.rollNo || '').toUpperCase().trim();
+    if (!/^(?:IAT|[0-9]{2}IAT)[0-9]{3,}$/.test(roll)) {
+      return res.status(400).json({ error: 'Invalid student roll number' });
+    }
+
+    await ensureTestBatchSubjectSeriesSchema();
+    let student = await pool.query(
+      `SELECT
+         COALESCE(tbs.roll_no, s.roll_no) AS roll_no,
+         COALESCE(tbs.name, s.name) AS name,
+         COALESCE(tbs.class, s.class) AS class,
+         COALESCE(tbs.board, s.board) AS board,
+         tbs.subjects,
+         legacy_series.name AS test_series_name,
+         physics_series.name AS physics_test_series_name,
+         mathematics_series.name AS mathematics_test_series_name
+       FROM public.test_batch_students tbs
+       FULL OUTER JOIN public.students s
+         ON UPPER(TRIM(s.roll_no)) = UPPER(TRIM(tbs.roll_no))
+       LEFT JOIN public.test_series legacy_series
+         ON legacy_series.id = tbs.test_series_id
+       LEFT JOIN public.test_series physics_series
+         ON physics_series.id = tbs.physics_test_series_id
+       LEFT JOIN public.test_series mathematics_series
+         ON mathematics_series.id = tbs.mathematics_test_series_id
+       WHERE UPPER(TRIM(COALESCE(tbs.roll_no, s.roll_no))) = UPPER(TRIM($1))
+       LIMIT 1`,
+      [roll]
+    );
+    if (student.rows.length === 0) {
+      return res.status(404).json({ error: 'Student not found' });
+    }
+
+    const marksResult = await pool.query(
+      'SELECT m.id,m.test_code,m.subject_name,m.total_marks,m.marks_obtained,m.comments,m.created_at,m.entered_by,m.entered_by_name,m.entered_at,m.updated_by,m.updated_by_name,m.updated_at,t.portion ' +
+      'FROM test_batch_marks m ' +
+      'LEFT JOIN test_batch_tests t ON UPPER(TRIM(t.test_code))=UPPER(TRIM(m.test_code)) ' +
+      'WHERE UPPER(TRIM(m.roll_no))=UPPER(TRIM($1)) ' +
+      'ORDER BY m.created_at DESC,m.id DESC',
+      [roll]
+    );
+
+    const attendanceResult = await pool.query(
+      'SELECT a.id,a.attendance_date,a.status,a.marked_by,a.marked_by_name,a.marked_at,a.edited_by,a.edited_by_name,a.edited_at,a.test_code, ' +
+      '(SELECT t.subject_name FROM test_batch_tests t WHERE UPPER(TRIM(t.test_code))=UPPER(TRIM(a.test_code)) LIMIT 1) AS subject_name ' +
+      'FROM test_batch_attendance a ' +
+      'WHERE UPPER(TRIM(a.roll_no))=UPPER(TRIM($1)) ' +
+      'AND EXISTS (SELECT 1 FROM test_batch_registrations tr ' +
+      'WHERE UPPER(TRIM(tr.roll_no))=UPPER(TRIM(a.roll_no)) ' +
+      'AND tr.writing_date=a.attendance_date ' +
+      'AND UPPER(TRIM(tr.test_code))=UPPER(TRIM(a.test_code)) AND tr.status=\'Registered\') ' +
+      'ORDER BY a.attendance_date DESC,a.id DESC LIMIT 100',
+      [roll]
+    );
+
+    const attendance = attendanceResult.rows;
+    const total = attendance.length;
+    const present = attendance.filter((row) => row.status === 'Present').length;
+    return res.json({
+      student: student.rows[0],
+      marks: marksResult.rows.map(marksComputedFields),
+      attendance,
+      attendancePercentage: total ? (present / total) * 100 : 0
+    });
+  } catch (err) {
+    console.error('GET /test-batch/student/:rollNo error:', err);
+    return res.status(500).json({ error: 'Failed to load Test Batch student data' });
+  }
+});
+
+/* =========================================================
    TEST BATCH MOBILE STUDENT MARKS / ATTENDANCE
    These endpoints are read-only student endpoints used by
    the Flutter Test Batch dashboard.
 ========================================================= */
 app.get('/test-batch/marks/:rollNo', async (req,res) => {
   try {
+    await ensureRecordAuditSchema();
     const roll = String(req.params.rollNo || '').toUpperCase().trim();
-    if (!/^IAT[0-9]{3,}$/.test(roll)) {
+    if (!/^(?:IAT|[0-9]{2}IAT)[0-9]{3,}$/.test(roll)) {
       return res.status(400).json({ error:'Invalid Test Batch roll number' });
     }
 
     const student = await pool.query(
-      'SELECT roll_no FROM test_batch_students WHERE UPPER(TRIM(roll_no))=UPPER(TRIM($1))',
+      'SELECT roll_no FROM public.students WHERE UPPER(TRIM(roll_no))=UPPER(TRIM($1)) ' +
+      'UNION ALL SELECT roll_no FROM public.test_batch_students WHERE UPPER(TRIM(roll_no))=UPPER(TRIM($1)) LIMIT 1',
       [roll]
     );
     if (student.rows.length === 0) {
-      return res.status(404).json({ error:'Test Batch student not found' });
+      return res.status(404).json({ error:'Student not found' });
     }
 
     const result = await pool.query(
-      'SELECT m.id,m.test_code,m.subject_name,m.total_marks,m.marks_obtained,m.comments,m.created_at,t.portion ' +
+      'SELECT m.id,m.test_code,m.subject_name,m.total_marks,m.marks_obtained,m.comments,m.created_at,m.entered_by,m.entered_by_name,m.entered_at,m.updated_by,m.updated_by_name,m.updated_at,t.portion ' +
       'FROM test_batch_marks m ' +
       'LEFT JOIN test_batch_tests t ON UPPER(TRIM(t.test_code))=UPPER(TRIM(m.test_code)) ' +
       'WHERE UPPER(TRIM(m.roll_no))=UPPER(TRIM($1)) ' +
@@ -8445,8 +9118,9 @@ app.get('/test-batch/marks/:rollNo', async (req,res) => {
 
 app.get('/test-batch/attendance/:rollNo', async (req,res) => {
   try {
+    await ensureRecordAuditSchema();
     const roll = String(req.params.rollNo || '').toUpperCase().trim();
-    if (!/^IAT[0-9]{3,}$/.test(roll)) {
+    if (!/^(?:IAT|[0-9]{2}IAT)[0-9]{3,}$/.test(roll)) {
       return res.status(400).json({ error:'Invalid Test Batch roll number' });
     }
 
@@ -8462,34 +9136,16 @@ app.get('/test-batch/attendance/:rollNo', async (req,res) => {
       'SELECT a.id, ' +
       '       a.attendance_date, ' +
       '       a.status, ' +
-      '       a.marked_by, a.marked_at, a.edited_by, a.edited_at, ' +
-      '       COALESCE((' +
-      '         SELECT tr.test_code FROM test_batch_registrations tr ' +
-      '         WHERE UPPER(TRIM(tr.roll_no))=UPPER(TRIM(a.roll_no)) ' +
-      '           AND tr.writing_date=a.attendance_date ' +
-      '         ORDER BY tr.registered_at DESC NULLS LAST,tr.test_code ASC LIMIT 1' +
-      '       ),(' +
-      '         SELECT t.test_code FROM test_batch_tests t ' +
-      '         WHERE t.writing_date=a.attendance_date ' +
-      '         ORDER BY t.test_code ASC LIMIT 1' +
-      '       )) AS test_code, ' +
-      '       COALESCE((' +
-      '         SELECT t.subject_name FROM test_batch_registrations tr ' +
-      '         JOIN test_batch_tests t ON UPPER(TRIM(t.test_code))=UPPER(TRIM(tr.test_code)) ' +
-      '         WHERE UPPER(TRIM(tr.roll_no))=UPPER(TRIM(a.roll_no)) ' +
-      '           AND tr.writing_date=a.attendance_date ' +
-      '         ORDER BY tr.registered_at DESC NULLS LAST,tr.test_code ASC LIMIT 1' +
-      '       ),(' +
-      '         SELECT t.subject_name FROM test_batch_tests t ' +
-      '         WHERE t.writing_date=a.attendance_date ' +
-      '         ORDER BY t.test_code ASC LIMIT 1' +
-      '       )) AS subject_name ' +
+      '       a.marked_by, a.marked_by_name, a.marked_at, a.edited_by, a.edited_by_name, a.edited_at, ' +
+      '       a.test_code, ' +
+      '       (SELECT t.subject_name FROM test_batch_tests t WHERE UPPER(TRIM(t.test_code))=UPPER(TRIM(a.test_code)) LIMIT 1) AS subject_name ' +
       'FROM test_batch_attendance a ' +
       'WHERE UPPER(TRIM(a.roll_no))=UPPER(TRIM($1)) ' +
       'AND EXISTS (' +
       '  SELECT 1 FROM test_batch_registrations tr ' +
       '  WHERE UPPER(TRIM(tr.roll_no))=UPPER(TRIM(a.roll_no)) ' +
-      '    AND tr.writing_date=a.attendance_date' +
+      '    AND tr.writing_date=a.attendance_date ' +
+      '    AND UPPER(TRIM(tr.test_code))=UPPER(TRIM(a.test_code)) AND tr.status=\'Registered\'' +
       ') ' +
       'ORDER BY a.attendance_date DESC,a.id DESC LIMIT 100',
       [roll]
@@ -8505,6 +9161,41 @@ app.get('/test-batch/attendance/:rollNo', async (req,res) => {
   } catch (err) {
     console.error('GET /test-batch/attendance/:rollNo error:',err);
     return res.status(500).json({ error:'Failed to load Test Batch attendance' });
+  }
+});
+
+
+app.get('/record-audit-history', requireRecordAuditActor, async (req,res) => {
+  try {
+    const recordType = String(req.query.recordType || '').trim();
+    const allowed = new Set(['marks','attendance','test_batch_marks','test_batch_attendance']);
+    if (!allowed.has(recordType)) return res.status(400).json({ error:'Valid recordType is required' });
+    const rollNo = String(req.query.rollNo || '').trim().toUpperCase();
+    if (!rollNo) return res.status(400).json({ error:'rollNo is required' });
+    const values = [recordType,rollNo];
+    let where = "WHERE record_type=$1 AND UPPER(TRIM(record_key->>'roll_no'))=$2";
+    if (req.query.testCode) {
+      values.push(String(req.query.testCode).trim().toUpperCase());
+      where += " AND UPPER(TRIM(record_key->>'test_code'))=$" + values.length;
+    }
+    if (req.query.attendanceDate) {
+      values.push(String(req.query.attendanceDate).trim());
+      where += " AND record_key->>'attendance_date'=$" + values.length;
+    }
+    if (req.query.subjectId) {
+      values.push(String(req.query.subjectId).trim());
+      where += " AND record_key->>'subject_id'=$" + values.length;
+    }
+    const result = await pool.query(
+      'SELECT id,record_type,record_key,action,old_value,new_value,actor_id,actor_name,changed_at ' +
+      'FROM record_audit_history ' + where +
+      ' ORDER BY changed_at DESC,id DESC LIMIT 100',
+      values
+    );
+    res.json({ history:result.rows });
+  } catch (err) {
+    console.error('GET /record-audit-history error:',err);
+    res.status(500).json({ error:'Failed to load record audit history' });
   }
 });
 
@@ -8623,9 +9314,26 @@ registerRecordEditRoutes(app, pool);
 registerTestBatchEditRequestRoutes(app, pool);
 
 async function startServer() {
+  // Persistent counters keep academic-year roll numbers unique and prevent
+  // deleted student records from causing a previously issued number to be reused.
   await pool.query(`
-    ALTER TABLE public.faculty_tasks
-      ADD COLUMN IF NOT EXISTS test_code TEXT
+    CREATE TABLE IF NOT EXISTS public.student_roll_number_sequences (
+      academic_year_start VARCHAR(4) NOT NULL,
+      department_code VARCHAR(6) NOT NULL,
+      last_sequence BIGINT NOT NULL DEFAULT 0 CHECK (last_sequence >= 0),
+      updated_at TIMESTAMPTZ NOT NULL DEFAULT CURRENT_TIMESTAMP,
+      PRIMARY KEY (academic_year_start, department_code)
+    )
+  `);
+  // Keep legacy IAT IDs valid and allow academic-year Test Batch IDs.
+  await pool.query(`
+    ALTER TABLE public.test_batch_students
+      DROP CONSTRAINT IF EXISTS chk_test_batch_roll_no
+  `);
+  await pool.query(`
+    ALTER TABLE public.test_batch_students
+      ADD CONSTRAINT chk_test_batch_roll_no
+      CHECK (roll_no ~ '^(IAT[0-9]{3,}|[0-9]{2}IAT[0-9]{3,})$')
   `);
   // Preserve previously assigned test codes, which the old form stored
   // in subject_name, while normalizing the new subject field.
@@ -8681,7 +9389,16 @@ async function startServer() {
   `);
   await pool.query(`
     ALTER TABLE public.students
-      ADD COLUMN IF NOT EXISTS test_writing_day VARCHAR(10)
+      ADD COLUMN IF NOT EXISTS test_writing_day VARCHAR(10),
+      ADD COLUMN IF NOT EXISTS mathematics_test_day VARCHAR(10),
+      ADD COLUMN IF NOT EXISTS physics_test_day VARCHAR(10)
+  `);
+  await pool.query(`
+    ALTER TABLE public.students
+      ALTER COLUMN mathematics_test_day TYPE VARCHAR(10)
+        USING mathematics_test_day::text,
+      ALTER COLUMN physics_test_day TYPE VARCHAR(10)
+        USING physics_test_day::text
   `);
   await pool.query(`
     ALTER TABLE public.test_batch_students
