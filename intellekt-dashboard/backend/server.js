@@ -8371,7 +8371,7 @@ app.post('/test-batch/students', requireTestBatchAttendanceMarksAccess, async (r
       }
     }
 
-    const rollNo = await generateRollNumber(client, academicYear, { reserve: true, departmentCode: 'IAT' });
+    const rollNo = await generateRollNumber(client, academicYear, { reserve: true, inTransaction: true, departmentCode: 'IAT' });
     const duplicateRoll = await client.query(
       'SELECT 1 FROM test_batch_students WHERE UPPER(TRIM(roll_no))=UPPER(TRIM($1)) LIMIT 1',
       [rollNo]
