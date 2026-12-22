@@ -3364,11 +3364,12 @@ app.delete('/faculty/:faculty_id', async (req, res) => {
 	
 // Return the enrolled-student count directly from the relevant student table.
 app.get('/student-count', async (req, res) => {
-  const { class: className, board, batch } = req.query;
+  const { class: className, board, batch, academic_year_from: academicYearFrom, academic_year_to: academicYearTo } = req.query;
   const normalizedBatch = String(batch || '').trim().toLowerCase();
 
-  if (!className || !board || !['regular batch', 'test batch'].includes(normalizedBatch)) {
-    return res.status(400).json({ error: 'class, board and a valid batch are required' });
+  if (!className || !board || !academicYearFrom || !academicYearTo ||
+      !['regular batch', 'test batch'].includes(normalizedBatch)) {
+    return res.status(400).json({ error: 'class, board, academic year and a valid batch are required' });
   }
 
   try {
@@ -3382,8 +3383,10 @@ app.get('/student-count', async (req, res) => {
            FROM test_batch_students
            WHERE UPPER(TRIM(class)) = UPPER(TRIM($1))
              AND UPPER(REGEXP_REPLACE(TRIM(board), '\\s+', '', 'g')) =
-                 UPPER(REGEXP_REPLACE(TRIM($2), '\\s+', '', 'g'))`,
-          [className, board]
+                 UPPER(REGEXP_REPLACE(TRIM($2), '\\s+', '', 'g'))
+             AND TRIM(COALESCE(academic_year_from::text, '')) = TRIM($3)
+             AND TRIM(COALESCE(academic_year_to::text, '')) = TRIM($4)`,
+          [className, board, academicYearFrom, academicYearTo]
         )
       : await pool.query(
           `WITH matched_students AS (
@@ -3393,6 +3396,8 @@ app.get('/student-count', async (req, res) => {
                AND UPPER(REGEXP_REPLACE(TRIM(s.board), '\\s+', '', 'g')) =
                    UPPER(REGEXP_REPLACE(TRIM($2), '\\s+', '', 'g'))
                AND LOWER(TRIM(COALESCE(s.batch, ''))) = 'regular batch'
+               AND TRIM(COALESCE(s.academic_year_from::text, '')) = TRIM($3)
+               AND TRIM(COALESCE(s.academic_year_to::text, '')) = TRIM($4)
            ),
            subject_flags AS (
              SELECT
@@ -3411,7 +3416,7 @@ app.get('/student-count', async (req, res) => {
              COUNT(*) FILTER (WHERE has_physics)::int AS physics_count,
              COUNT(*) FILTER (WHERE has_mathematics AND has_physics)::int AS both_count
            FROM subject_flags`,
-          [className, board]
+          [className, board, academicYearFrom, academicYearTo]
         );
 
     const counts = result.rows[0] || {};
@@ -3425,6 +3430,8 @@ app.get('/student-count', async (req, res) => {
       batch: normalizedBatch === 'test batch' ? 'Test Batch' : 'Regular Batch',
       class: String(className).trim(),
       board: String(board).trim(),
+      academic_year_from: String(academicYearFrom).trim(),
+      academic_year_to: String(academicYearTo).trim(),
     });
   } catch (err) {
     console.error('GET /student-count error:', err);
