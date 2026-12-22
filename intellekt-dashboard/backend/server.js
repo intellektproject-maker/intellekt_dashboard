@@ -8298,6 +8298,7 @@ app.get('/test-batch/students', requireTestBatchAttendanceMarksAccess, async (re
       'SELECT s.roll_no, s.name, s.class, s.board, s.subjects, s.test_series_id, ' +
       'COALESCE(s.physics_test_series_id,s.test_series_id) AS physics_test_series_id, ' +
       'COALESCE(s.mathematics_test_series_id,s.test_series_id) AS mathematics_test_series_id, ' +
+      's.academic_year_from, s.academic_year_to, ' +
       'ts.name AS test_series_name ' +
       'FROM public.test_batch_students s ' +
       'LEFT JOIN public.test_series ts ON ts.id = s.test_series_id ' +
