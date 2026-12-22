@@ -3584,16 +3584,9 @@ async function generateRollNumber(db, academicYear, { reserve = false, departmen
       const sequence = Number(match[1]);
       return Number.isSafeInteger(sequence) ? Math.max(highest, sequence) : highest;
     }, 0);
-    const stored = await client.query(
-      "SELECT last_sequence FROM public.student_roll_number_sequences WHERE academic_year_start=$1 AND department_code=$2",
-      [startYear, departmentCode]
-    );
-    const lastIssued = Number(stored.rows[0]?.last_sequence || 0);
-    // Regular Batch uses successfully saved student records only.
-    // Test Batch retains its existing stored-sequence behaviour.
-    const nextSequence = departmentCode === 'IA'
-      ? highestExisting + 1
-      : Math.max(lastIssued, highestExisting) + 1;
+    // Derive the next number only from successfully saved student records.
+    // A previously reserved but unused sequence must not create gaps.
+    const nextSequence = highestExisting + 1;
 
     if (!Number.isSafeInteger(nextSequence) || nextSequence < 1) {
       throw new Error('Unable to generate a valid roll number sequence.');
