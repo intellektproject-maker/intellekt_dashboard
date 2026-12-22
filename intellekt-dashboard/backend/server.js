@@ -8563,6 +8563,60 @@ app.delete('/test-batch/students/:roll_no', requireTestBatchAttendanceMarksAcces
   }
 });
 
+app.get('/test-batch/student-report/:rollNo', requireTestBatchAttendanceMarksAccess, async (req,res) => {
+  try {
+    await ensureTestBatchSubjectSeriesSchema();
+    const roll = String(req.params.rollNo || '').trim().toUpperCase();
+    if (!/^(?:IAT|[0-9]{2}IAT)[0-9]{3,}$/.test(roll)) {
+      return res.status(400).json({ error:'Invalid Test Batch roll number' });
+    }
+
+    const studentResult = await pool.query(
+      'SELECT s.roll_no,s.name,s.class,s.board,s.subjects,s.academic_year_from,s.academic_year_to,' +
+      'COALESCE(s.physics_test_series_id,s.test_series_id) AS physics_test_series_id,' +
+      'COALESCE(s.mathematics_test_series_id,s.test_series_id) AS mathematics_test_series_id,' +
+      'pts.name AS physics_test_series_name,mts.name AS mathematics_test_series_name ' +
+      'FROM public.test_batch_students s ' +
+      'LEFT JOIN public.test_series pts ON pts.id=COALESCE(s.physics_test_series_id,s.test_series_id) ' +
+      'LEFT JOIN public.test_series mts ON mts.id=COALESCE(s.mathematics_test_series_id,s.test_series_id) ' +
+      'WHERE UPPER(TRIM(s.roll_no))=$1 LIMIT 1',
+      [roll]
+    );
+    if (!studentResult.rows.length) return res.status(404).json({ error:'Test Batch student not found' });
+
+    const testsResult = await pool.query(
+      'SELECT t.test_code,t.subject_name,t.test_date,t.writing_date,t.total_marks,t.portion,t.chapter,' +
+      'ts.name AS test_series_name,m.marks_obtained,m.total_marks AS marks_total,m.comments,' +
+      'r.status AS registration_status,r.writing_date AS registered_writing_date,' +
+      'a.status AS attendance_status,a.attendance_date ' +
+      'FROM public.test_batch_students s ' +
+      'JOIN public.test_batch_tests t ON (' +
+      '(LOWER(TRIM(t.subject_name)) IN (\'mathematics\',\'maths\') AND t.test_series_id=COALESCE(s.mathematics_test_series_id,s.test_series_id)) OR ' +
+      '(LOWER(TRIM(t.subject_name))=\'physics\' AND t.test_series_id=COALESCE(s.physics_test_series_id,s.test_series_id))' +
+      ') ' +
+      'JOIN public.test_series ts ON ts.id=t.test_series_id ' +
+      'LEFT JOIN public.test_batch_marks m ON UPPER(TRIM(m.roll_no))=UPPER(TRIM(s.roll_no)) AND UPPER(TRIM(m.test_code))=UPPER(TRIM(t.test_code)) ' +
+      'LEFT JOIN public.test_batch_registrations r ON UPPER(TRIM(r.roll_no))=UPPER(TRIM(s.roll_no)) AND UPPER(TRIM(r.test_code))=UPPER(TRIM(t.test_code)) ' +
+      'LEFT JOIN public.test_batch_attendance a ON UPPER(TRIM(a.roll_no))=UPPER(TRIM(s.roll_no)) AND UPPER(TRIM(a.test_code))=UPPER(TRIM(t.test_code)) ' +
+      'AND a.attendance_date=COALESCE(r.writing_date,t.writing_date,t.test_date) ' +
+      'WHERE UPPER(TRIM(s.roll_no))=$1 ' +
+      'AND ((LOWER(TRIM(t.subject_name)) IN (\'mathematics\',\'maths\') AND (LOWER(TRIM(COALESCE(s.subjects,\'\'))) IN (\'mathematics\',\'both\'))) ' +
+      'OR (LOWER(TRIM(t.subject_name))=\'physics\' AND LOWER(TRIM(COALESCE(s.subjects,\'\'))) IN (\'physics\',\'both\'))) ' +
+      'ORDER BY CASE WHEN LOWER(TRIM(t.subject_name)) IN (\'mathematics\',\'maths\') THEN 1 ELSE 2 END,' +
+      'COALESCE(t.writing_date,t.test_date) ASC,t.test_code ASC',
+      [roll]
+    );
+
+    return res.json({
+      student: studentResult.rows[0],
+      tests: testsResult.rows
+    });
+  } catch (err) {
+    console.error('GET /test-batch/student-report/:rollNo error:',err);
+    return res.status(500).json({ error:'Failed to generate Test Batch student report' });
+  }
+});
+
 app.get('/test-batch/marks', requireTestBatchAttendanceMarksAccess, async (req,res) => {
   try {
     const { search, seriesId, testCode } = req.query;
