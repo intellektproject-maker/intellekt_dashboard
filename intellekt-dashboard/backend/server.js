@@ -3778,7 +3778,7 @@ app.post('/students', async (req, res) => {
 		if (enquiry_id) {
 			const admissionLock = await client.query(
 				`SELECT id FROM enquiries
-				 WHERE id=$1 AND status IN ('Pending','Rejected','Admission In Progress') AND admission_token=$2
+				 WHERE id=$1 AND status IN ('New','Pending','Rejected','Admission In Progress') AND admission_token=$2
 				 FOR UPDATE`,
 				[enquiry_id, String(admission_token || '')]
 			);
@@ -3890,7 +3890,7 @@ app.post('/students', async (req, res) => {
 			const admitted = await client.query(
 				`UPDATE enquiries
 				 SET status='Admitted', admission_token=NULL, admission_started_at=NULL
-				 WHERE id=$1 AND status IN ('Pending','Rejected','Admission In Progress') AND admission_token=$2
+				 WHERE id=$1 AND status IN ('New','Pending','Rejected','Admission In Progress') AND admission_token=$2
 				 RETURNING id`,
 				[enquiry_id, String(admission_token || '')]
 			);
@@ -8361,7 +8361,7 @@ app.post('/test-batch/students', requireTestBatchAttendanceMarksAccess, async (r
     if (enquiry_id) {
       const admissionLock = await client.query(
         `SELECT id FROM enquiries
-         WHERE id=$1 AND status IN ('Pending','Rejected','Admission In Progress') AND admission_token=$2
+         WHERE id=$1 AND status IN ('New','Pending','Rejected','Admission In Progress') AND admission_token=$2
          FOR UPDATE`,
         [enquiry_id, String(admission_token || '')]
       );
@@ -8430,7 +8430,7 @@ app.post('/test-batch/students', requireTestBatchAttendanceMarksAccess, async (r
       const admitted = await client.query(
         `UPDATE enquiries
          SET status='Admitted', admission_token=NULL, admission_started_at=NULL, comment=NULL, reason=NULL
-         WHERE id=$1 AND status IN ('Pending','Rejected','Admission In Progress') AND admission_token=$2
+         WHERE id=$1 AND status IN ('New','Pending','Rejected','Admission In Progress') AND admission_token=$2
          RETURNING id`,
         [enquiry_id, String(admission_token || '')]
       );
