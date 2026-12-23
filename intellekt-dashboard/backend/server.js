@@ -3364,11 +3364,12 @@ app.delete('/faculty/:faculty_id', async (req, res) => {
 	
 // Return the enrolled-student count directly from the relevant student table.
 app.get('/student-count', async (req, res) => {
-  const { class: className, board, batch } = req.query;
+  const { class: className, board, batch, academic_year_from: academicYearFrom, academic_year_to: academicYearTo } = req.query;
   const normalizedBatch = String(batch || '').trim().toLowerCase();
 
-  if (!className || !board || !['regular batch', 'test batch'].includes(normalizedBatch)) {
-    return res.status(400).json({ error: 'class, board and a valid batch are required' });
+  if (!className || !board || !academicYearFrom || !academicYearTo ||
+      !['regular batch', 'test batch'].includes(normalizedBatch)) {
+    return res.status(400).json({ error: 'class, board, academic year and a valid batch are required' });
   }
 
   try {
@@ -3382,8 +3383,10 @@ app.get('/student-count', async (req, res) => {
            FROM test_batch_students
            WHERE UPPER(TRIM(class)) = UPPER(TRIM($1))
              AND UPPER(REGEXP_REPLACE(TRIM(board), '\\s+', '', 'g')) =
-                 UPPER(REGEXP_REPLACE(TRIM($2), '\\s+', '', 'g'))`,
-          [className, board]
+                 UPPER(REGEXP_REPLACE(TRIM($2), '\\s+', '', 'g'))
+             AND TRIM(COALESCE(academic_year_from::text, '')) = TRIM($3)
+             AND TRIM(COALESCE(academic_year_to::text, '')) = TRIM($4)`,
+          [className, board, academicYearFrom, academicYearTo]
         )
       : await pool.query(
           `WITH matched_students AS (
@@ -3393,6 +3396,8 @@ app.get('/student-count', async (req, res) => {
                AND UPPER(REGEXP_REPLACE(TRIM(s.board), '\\s+', '', 'g')) =
                    UPPER(REGEXP_REPLACE(TRIM($2), '\\s+', '', 'g'))
                AND LOWER(TRIM(COALESCE(s.batch, ''))) = 'regular batch'
+               AND TRIM(COALESCE(s.academic_year_from::text, '')) = TRIM($3)
+               AND TRIM(COALESCE(s.academic_year_to::text, '')) = TRIM($4)
            ),
            subject_flags AS (
              SELECT
@@ -3411,7 +3416,7 @@ app.get('/student-count', async (req, res) => {
              COUNT(*) FILTER (WHERE has_physics)::int AS physics_count,
              COUNT(*) FILTER (WHERE has_mathematics AND has_physics)::int AS both_count
            FROM subject_flags`,
-          [className, board]
+          [className, board, academicYearFrom, academicYearTo]
         );
 
     const counts = result.rows[0] || {};
@@ -3425,6 +3430,8 @@ app.get('/student-count', async (req, res) => {
       batch: normalizedBatch === 'test batch' ? 'Test Batch' : 'Regular Batch',
       class: String(className).trim(),
       board: String(board).trim(),
+      academic_year_from: String(academicYearFrom).trim(),
+      academic_year_to: String(academicYearTo).trim(),
     });
   } catch (err) {
     console.error('GET /student-count error:', err);
@@ -3584,16 +3591,9 @@ async function generateRollNumber(db, academicYear, { reserve = false, departmen
       const sequence = Number(match[1]);
       return Number.isSafeInteger(sequence) ? Math.max(highest, sequence) : highest;
     }, 0);
-    const stored = await client.query(
-      "SELECT last_sequence FROM public.student_roll_number_sequences WHERE academic_year_start=$1 AND department_code=$2",
-      [startYear, departmentCode]
-    );
-    const lastIssued = Number(stored.rows[0]?.last_sequence || 0);
-    // Regular Batch uses successfully saved student records only.
-    // Test Batch retains its existing stored-sequence behaviour.
-    const nextSequence = departmentCode === 'IA'
-      ? highestExisting + 1
-      : Math.max(lastIssued, highestExisting) + 1;
+    // Derive the next number only from successfully saved student records.
+    // A previously reserved but unused sequence must not create gaps.
+    const nextSequence = highestExisting + 1;
 
     if (!Number.isSafeInteger(nextSequence) || nextSequence < 1) {
       throw new Error('Unable to generate a valid roll number sequence.');
@@ -3778,7 +3778,7 @@ app.post('/students', async (req, res) => {
 		if (enquiry_id) {
 			const admissionLock = await client.query(
 				`SELECT id FROM enquiries
-				 WHERE id=$1 AND status IN ('Pending','Rejected','Admission In Progress') AND admission_token=$2
+				 WHERE id=$1 AND status IN ('New','Pending','Rejected','Admission In Progress') AND admission_token=$2
 				 FOR UPDATE`,
 				[enquiry_id, String(admission_token || '')]
 			);
@@ -3890,7 +3890,7 @@ app.post('/students', async (req, res) => {
 			const admitted = await client.query(
 				`UPDATE enquiries
 				 SET status='Admitted', admission_token=NULL, admission_started_at=NULL
-				 WHERE id=$1 AND status IN ('Pending','Rejected','Admission In Progress') AND admission_token=$2
+				 WHERE id=$1 AND status IN ('New','Pending','Rejected','Admission In Progress') AND admission_token=$2
 				 RETURNING id`,
 				[enquiry_id, String(admission_token || '')]
 			);
@@ -8298,6 +8298,7 @@ app.get('/test-batch/students', requireTestBatchAttendanceMarksAccess, async (re
       'SELECT s.roll_no, s.name, s.class, s.board, s.subjects, s.test_series_id, ' +
       'COALESCE(s.physics_test_series_id,s.test_series_id) AS physics_test_series_id, ' +
       'COALESCE(s.mathematics_test_series_id,s.test_series_id) AS mathematics_test_series_id, ' +
+      's.academic_year_from, s.academic_year_to, ' +
       'ts.name AS test_series_name ' +
       'FROM public.test_batch_students s ' +
       'LEFT JOIN public.test_series ts ON ts.id = s.test_series_id ' +
@@ -8361,7 +8362,7 @@ app.post('/test-batch/students', requireTestBatchAttendanceMarksAccess, async (r
     if (enquiry_id) {
       const admissionLock = await client.query(
         `SELECT id FROM enquiries
-         WHERE id=$1 AND status IN ('Pending','Rejected','Admission In Progress') AND admission_token=$2
+         WHERE id=$1 AND status IN ('New','Pending','Rejected','Admission In Progress') AND admission_token=$2
          FOR UPDATE`,
         [enquiry_id, String(admission_token || '')]
       );
@@ -8430,7 +8431,7 @@ app.post('/test-batch/students', requireTestBatchAttendanceMarksAccess, async (r
       const admitted = await client.query(
         `UPDATE enquiries
          SET status='Admitted', admission_token=NULL, admission_started_at=NULL, comment=NULL, reason=NULL
-         WHERE id=$1 AND status IN ('Pending','Rejected','Admission In Progress') AND admission_token=$2
+         WHERE id=$1 AND status IN ('New','Pending','Rejected','Admission In Progress') AND admission_token=$2
          RETURNING id`,
         [enquiry_id, String(admission_token || '')]
       );
@@ -8559,6 +8560,60 @@ app.delete('/test-batch/students/:roll_no', requireTestBatchAttendanceMarksAcces
     res.status(500).json({ error:'Failed to delete Test Batch student' });
   } finally {
     client.release();
+  }
+});
+
+app.get('/test-batch/student-report/:rollNo', requireTestBatchAttendanceMarksAccess, async (req,res) => {
+  try {
+    await ensureTestBatchSubjectSeriesSchema();
+    const roll = String(req.params.rollNo || '').trim().toUpperCase();
+    if (!/^(?:IAT|[0-9]{2}IAT)[0-9]{3,}$/.test(roll)) {
+      return res.status(400).json({ error:'Invalid Test Batch roll number' });
+    }
+
+    const studentResult = await pool.query(
+      'SELECT s.roll_no,s.name,s.class,s.board,s.subjects,s.academic_year_from,s.academic_year_to,' +
+      'COALESCE(s.physics_test_series_id,s.test_series_id) AS physics_test_series_id,' +
+      'COALESCE(s.mathematics_test_series_id,s.test_series_id) AS mathematics_test_series_id,' +
+      'pts.name AS physics_test_series_name,mts.name AS mathematics_test_series_name ' +
+      'FROM public.test_batch_students s ' +
+      'LEFT JOIN public.test_series pts ON pts.id=COALESCE(s.physics_test_series_id,s.test_series_id) ' +
+      'LEFT JOIN public.test_series mts ON mts.id=COALESCE(s.mathematics_test_series_id,s.test_series_id) ' +
+      'WHERE UPPER(TRIM(s.roll_no))=$1 LIMIT 1',
+      [roll]
+    );
+    if (!studentResult.rows.length) return res.status(404).json({ error:'Test Batch student not found' });
+
+    const testsResult = await pool.query(
+      'SELECT t.test_code,t.subject_name,t.test_date,t.writing_date,t.total_marks,t.portion,t.chapter,' +
+      'ts.name AS test_series_name,m.marks_obtained,m.total_marks AS marks_total,m.comments,' +
+      'r.status AS registration_status,r.writing_date AS registered_writing_date,' +
+      'a.status AS attendance_status,a.attendance_date ' +
+      'FROM public.test_batch_students s ' +
+      'JOIN public.test_batch_tests t ON (' +
+      '(LOWER(TRIM(t.subject_name)) IN (\'mathematics\',\'maths\') AND t.test_series_id=COALESCE(s.mathematics_test_series_id,s.test_series_id)) OR ' +
+      '(LOWER(TRIM(t.subject_name))=\'physics\' AND t.test_series_id=COALESCE(s.physics_test_series_id,s.test_series_id))' +
+      ') ' +
+      'JOIN public.test_series ts ON ts.id=t.test_series_id ' +
+      'LEFT JOIN public.test_batch_marks m ON UPPER(TRIM(m.roll_no))=UPPER(TRIM(s.roll_no)) AND UPPER(TRIM(m.test_code))=UPPER(TRIM(t.test_code)) ' +
+      'LEFT JOIN public.test_batch_registrations r ON UPPER(TRIM(r.roll_no))=UPPER(TRIM(s.roll_no)) AND UPPER(TRIM(r.test_code))=UPPER(TRIM(t.test_code)) ' +
+      'LEFT JOIN public.test_batch_attendance a ON UPPER(TRIM(a.roll_no))=UPPER(TRIM(s.roll_no)) AND UPPER(TRIM(a.test_code))=UPPER(TRIM(t.test_code)) ' +
+      'AND a.attendance_date=COALESCE(r.writing_date,t.writing_date,t.test_date) ' +
+      'WHERE UPPER(TRIM(s.roll_no))=$1 ' +
+      'AND ((LOWER(TRIM(t.subject_name)) IN (\'mathematics\',\'maths\') AND (LOWER(TRIM(COALESCE(s.subjects,\'\'))) IN (\'mathematics\',\'both\'))) ' +
+      'OR (LOWER(TRIM(t.subject_name))=\'physics\' AND LOWER(TRIM(COALESCE(s.subjects,\'\'))) IN (\'physics\',\'both\'))) ' +
+      'ORDER BY CASE WHEN LOWER(TRIM(t.subject_name)) IN (\'mathematics\',\'maths\') THEN 1 ELSE 2 END,' +
+      'COALESCE(t.writing_date,t.test_date) ASC,t.test_code ASC',
+      [roll]
+    );
+
+    return res.json({
+      student: studentResult.rows[0],
+      tests: testsResult.rows
+    });
+  } catch (err) {
+    console.error('GET /test-batch/student-report/:rollNo error:',err);
+    return res.status(500).json({ error:'Failed to generate Test Batch student report' });
   }
 });
 
