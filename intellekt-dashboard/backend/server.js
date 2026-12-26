@@ -9493,10 +9493,12 @@ async function startServer() {
   });
   testBatchPushWorker.start();
 
-  // Run at startup, then once per minute. The daily-task advisory lock and
+  // Run at startup, then once per minute (or FACULTY_TASK_JOB_INTERVAL_MS). The daily-task advisory lock and
   // overdue notification ledger make repeated scheduler/API runs safe.
   runFacultyTaskNotificationJobs();
-  setInterval(runFacultyTaskNotificationJobs, 60 * 1000).unref();
+  const facultyTaskJobIntervalMs =
+    Number(process.env.FACULTY_TASK_JOB_INTERVAL_MS) || 60 * 1000;
+  setInterval(runFacultyTaskNotificationJobs, facultyTaskJobIntervalMs).unref();
 
   app.listen(PORT, '0.0.0.0', () => {
     console.log(`Server running on port ${PORT}`);
